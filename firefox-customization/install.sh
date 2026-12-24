@@ -1,155 +1,245 @@
 #!/usr/bin/env bash
-# ============================================================================
-# Автоматическая установка Firefox Customization (Linux / macOS)
-# Использование:
-#   ./install.sh [--profile /path/to/profile] [--link] [--with-user-js] [--yes]
-# ============================================================================
+# Linux/macOS, including Bash 3.2. Never run this as root.
 set -euo pipefail
+umask 077
+unset CDPATH
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE_CHROME="$SCRIPT_DIR/chrome"
-SOURCE_USER_JS="$SCRIPT_DIR/user.js"
+die() { echo "$*" >&2; exit 1; }
+usage() { echo "Использование: $0 [--profile ПУТЬ] [--link] [--with-user-js] [--yes]"; }
+exists() { [[ -e "$1" || -L "$1" ]]; }
+plain_file() { [[ -f "$1" && ! -L "$1" ]] || die "Нужен обычный файл без ссылок: $1"; }
 
-PROFILE_PATH=""
-MODE="copy"
-WITH_USER_JS=0
-ASSUME_YES=0
+plain_directory() {
+    local path physical
+    [[ -d "$1" && ! -L "$1" && "$1" != *$'\n'* ]] || die "Неверный каталог: $1"
+    path=$(cd -L -- "$1" && pwd -L) || exit 1
+    physical=$(cd -L -- "$1" && pwd -P) || exit 1
+    [[ "$path" == "$physical" && "$path" != / ]] || die "Недопустимый путь или ссылка: $1"
+    printf '%s\n' "$path"
+}
 
-while [[ $# -gt 0 ]]; do
+plain_tree() {
+    local bad
+    [[ -d "$1" && ! -L "$1" ]] || die "Нужна обычная папка без ссылок: $1"
+    bad=$(find "$1" ! -type f ! -type d -print)
+    [[ -z "$bad" ]] || die "Обнаружена ссылка или специальный файл: $bad"
+}
+
+# Only an unambiguous initialized profile is eligible for unattended selection.
+find_profile() {
+    local root ini records relative value found=""
+    for root in "$HOME/.mozilla/firefox" "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox" \
+                "$HOME/snap/firefox/common/.mozilla/firefox" "$HOME/Library/Application Support/Firefox"; do
+        ini="$root/profiles.ini"
+        [[ -f "$ini" ]] || continue
+        plain_directory "$root" >/dev/null
+        plain_file "$ini"
+        records=$(awk '
+            function emit() { if (profile && path != "") print rel ":" path }
+            { sub(/\r$/, "") }
+            /^\[/ { emit(); profile = /^\[Profile[0-9]+\]$/; rel = 1; path = ""; next }
+            /^IsRelative=/ { rel = substr($0, 12) }
+            /^Path=/ { path = substr($0, 6) }
+            END { emit() }
+        ' "$ini") || exit 1
+        while IFS=: read -r relative value; do
+            [[ -n "$value" ]] || continue
+            if [[ "$relative" == 1 && "$value" != /* && "/$value/" != */../* ]]; then
+                value="$root/$value"
+            elif [[ "$relative" != 0 || "$value" != /* ]]; then
+                continue
+            fi
+            [[ -d "$value" ]] || continue
+            [[ -z "$found" ]] || die "Найдено несколько профилей. Укажите --profile ПУТЬ."
+            found=$value
+        done <<< "$records"
+    done
+    [[ -n "$found" ]] || die "Профиль Firefox не найден. Укажите --profile ПУТЬ."
+    printf '%s\n' "$found"
+}
+
+validate_text() {
+    iconv -f UTF-8 -t UTF-8 "$1" >/dev/null || die "Ожидается UTF-8: $1"
+    LC_ALL=C tr -d '\000' < "$1" | cmp -s "$1" - || die "В файле есть NUL: $1"
+}
+
+stage_settings() {
+    local template="$source_dir/user.js" original=/dev/null needs_newline=0
+    plain_file "$template"
+    validate_text "$template"
+    if exists "$dest_js"; then
+        plain_file "$dest_js"
+        validate_text "$dest_js"
+        original=$dest_js
+        cat "$original" > "$new_js"
+        [[ -z "$(tail -c 1 "$original")" ]] || needs_newline=1
+    fi
+
+    # Append, never rewrite existing bytes. Parse only the active boolean
+    # defaults shipped in user.js. A conflicting preference needs review.
+    # BINMODE prevents Git Bash awk from stripping CR during input.
+    LC_ALL=C awk -v BINMODE=3 -v sep="$needs_newline" '
+        function fail(message) { print message > "/dev/stderr"; failed = 1; exit 1 }
+        FNR == 1 { sub(/^\357\273\277/, "") }
+        FILENAME == ARGV[1] {
+            sub(/\r$/, "")
+            if (/^[[:space:]]*(\/\/|$)/) next
+            if (!/^user_pref\("[A-Za-z0-9_.-]+", true\);$/) fail("Invalid user.js template")
+            split($0, words, "\""); key[++count] = words[2]; line[count] = $0
+            next
+        }
+        {
+            if (sub(/\r$/, "")) cr = "\r"
+            if (/^[[:space:]]*(\/\/|#|$)/) next
+            for (i = 1; i <= count; ++i) {
+                if (!index($0, "\"" key[i] "\"") && !index($0, "\047" key[i] "\047")) continue
+                text = $0
+                sub(/\/\/.*$/, "", text); gsub(/[[:space:]]/, "", text); gsub(/\047/, "\"", text)
+                if (text != "user_pref(\"" key[i] "\",true);") fail("Conflict in user.js: " key[i])
+                found[i] = 1
+            }
+        }
+        END {
+            if (failed) exit 1
+            if (!count) fail("Empty user.js template")
+            for (i = 1; i <= count; ++i) if (!found[i]) {
+                if (sep) printf "%s\n", cr
+                printf "%s%s\n", line[i], cr
+                sep = 0
+            }
+        }
+    ' "$template" "$original" >> "$new_js"
+    if [[ "$original" == /dev/null ]]; then
+        cat "$template" > "$new_js"
+    elif cmp -s "$original" "$new_js"; then
+        rm "$new_js"
+    fi
+}
+
+profile=""
+link=0
+settings=0
+while (( $# )); do
     case "$1" in
-        --profile)
-            PROFILE_PATH="${2:-}"
-            shift 2
-            ;;
-        --link)
-            MODE="link"
-            shift
-            ;;
-        --with-user-js)
-            WITH_USER_JS=1
-            shift
-            ;;
-        -y|--yes)
-            ASSUME_YES=1
-            shift
-            ;;
-        -h|--help)
-            echo "Использование: $0 [--profile ПУТЬ] [--link] [--with-user-js] [--yes]"
-            exit 0
-            ;;
-        *)
-            echo "Неизвестный параметр: $1" >&2
-            exit 1
-            ;;
+        --profile) [[ $# -ge 2 && -n "${2:-}" ]] || die "Укажите --profile ПУТЬ."
+                   profile=$2; shift 2 ;;
+        --link) link=1; shift ;;
+        --with-user-js) settings=1; shift ;;
+        -y|--yes) shift ;;  # Compatibility: never imply --with-user-js.
+        -h|--help) usage; exit 0 ;;
+        *) die "Неизвестный параметр: $1" ;;
     esac
 done
 
-if [[ ! -d "$SOURCE_CHROME" ]]; then
-    echo "Ошибка: не найдена папка темы $SOURCE_CHROME" >&2
-    exit 1
-fi
-
-find_default_profile() {
-    local candidates=(
-        "$HOME/.mozilla/firefox"
-        "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
-        "$HOME/snap/firefox/common/.mozilla/firefox"
-        "$HOME/Library/Application Support/Firefox"
-    )
-
-    for root in "${candidates[@]}"; do
-        local ini="$root/profiles.ini"
-        [[ -f "$ini" ]] || continue
-
-        local install_default
-        install_default="$(awk -F= '/^\[Install/{in_inst=1; next} /^\[/{in_inst=0} in_inst && $1=="Default"{print $2; exit}' "$ini" | tr -d '\r')"
-        if [[ -n "$install_default" ]]; then
-            if [[ -d "$root/$install_default" ]]; then
-                echo "$root/$install_default"
-                return 0
-            elif [[ -d "$install_default" ]]; then
-                echo "$install_default"
-                return 0
-            fi
+source_dir=$(plain_directory "$(dirname "${BASH_SOURCE[0]}")")
+source_chrome="$source_dir/chrome"
+plain_tree "$source_chrome"
+plain_file "$source_chrome/userChrome.css"
+plain_file "$source_chrome/userContent.css"
+[[ -n "$profile" ]] || profile=$(find_profile)
+profile=$(plain_directory "$profile")
+plain_file "$profile/prefs.js"
+[[ "$profile/" != "$source_dir/"* && "$source_dir/" != "$profile/"* ]] ||
+    die "Профиль и каталог установщика не должны пересекаться."
+if exists "$profile/lock"; then die "Закройте Firefox и проверьте блокировку профиля."; fi
+for lock in "$profile/parent.lock" "$profile/.parentlock"; do
+    if exists "$lock"; then
+        plain_file "$lock"
+        if command -v lsof >/dev/null && lsof -t "$lock" >/dev/null 2>&1; then
+            die "Профиль занят. Закройте Firefox."
         fi
+    fi
+done
 
-        local prof_path
-        prof_path="$(awk -F= '
-            /^\[Profile/{p=""; def=0; rel=1; next}
-            /^\[/{if(def && p!=""){print rel":"p; exit}}
-            $1=="Path"{p=$2}
-            $1=="IsRelative"{rel=$2}
-            $1=="Default" && $2=="1"{def=1}
-            END{if(def && p!=""){print rel":"p}}
-        ' "$ini" | tr -d '\r')"
-        if [[ -n "$prof_path" ]]; then
-            local is_rel="${prof_path%%:*}"
-            local rel_val="${prof_path#*:}"
-            local resolved="$rel_val"
-            [[ "$is_rel" != "0" ]] && resolved="$root/$rel_val"
-            if [[ -d "$resolved" ]]; then
-                echo "$resolved"
-                return 0
-            fi
-        fi
-    done
-    return 1
+echo "Профиль: $profile"
+dest_chrome="$profile/chrome"
+dest_js="$profile/user.js"
+stage="$profile/.solasfor-browser.install"
+new_chrome="$stage/chrome"
+new_js="$stage/user.js"
+suffix="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+backup_chrome="$dest_chrome.backup-$suffix"
+backup_js="$dest_js.backup-$suffix"
+if exists "$backup_chrome" || exists "$backup_js"; then die "Резервный путь уже занят."; fi
+swapping_chrome=0
+swapping_js=0
+committed=0
+
+# All three paths are on the same filesystem. A missing staged entry means
+# its final rename succeeded, even if a signal arrived immediately afterwards.
+swap() {
+    if exists "$2"; then mv "$2" "$3"; fi
+    mv "$1" "$2"
 }
 
-if [[ -z "$PROFILE_PATH" ]]; then
-    if ! PROFILE_PATH="$(find_default_profile)"; then
-        echo "Не удалось автоматически определить профиль Firefox. Укажите его через --profile ПУТЬ." >&2
-        exit 1
+restore() {
+    if ! exists "$1"; then mv "$2" "$1" || return 1; fi
+    if exists "$3"; then
+        if exists "$2"; then return 1; fi
+        mv "$3" "$2" || return 1
     fi
-fi
+}
 
-if [[ ! -d "$PROFILE_PATH" ]]; then
-    echo "Ошибка: папка профиля не существует: $PROFILE_PATH" >&2
-    exit 1
-fi
-
-PROFILE_PATH="$(cd "$PROFILE_PATH" && pwd)"
-echo "Целевой профиль Firefox: $PROFILE_PATH"
-
-TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
-DEST_CHROME="$PROFILE_PATH/chrome"
-
-if [[ -e "$DEST_CHROME" || -L "$DEST_CHROME" ]]; then
-    if [[ -L "$DEST_CHROME" && "$(readlink "$DEST_CHROME")" == "$SOURCE_CHROME" && "$MODE" == "link" ]]; then
-        echo "Симлинк chrome уже указывает на репозиторий: $DEST_CHROME"
-    else
-        BACKUP_CHROME="$PROFILE_PATH/chrome.backup-$TIMESTAMP"
-        mv "$DEST_CHROME" "$BACKUP_CHROME"
-        echo "Создана резервная копия прежней папки chrome: $BACKUP_CHROME"
+finish() {
+    local status=$? failed=0
+    trap - EXIT
+    trap '' HUP INT TERM
+    if (( ! committed )); then
+        if (( swapping_js )); then restore "$new_js" "$dest_js" "$backup_js" || failed=1; fi
+        if (( swapping_chrome )); then restore "$new_chrome" "$dest_chrome" "$backup_chrome" || failed=1; fi
+        if (( failed )); then
+            echo "Откат не завершён. Проверьте: $stage; $backup_chrome; $backup_js" >&2
+            exit 1
+        fi
     fi
-fi
+    rm -rf "$stage"
+    exit "$status"
+}
 
-if [[ ! -e "$DEST_CHROME" && ! -L "$DEST_CHROME" ]]; then
-    if [[ "$MODE" == "link" ]]; then
-        ln -s "$SOURCE_CHROME" "$DEST_CHROME"
-        echo "Создан симлинк chrome -> $SOURCE_CHROME"
-    else
-        cp -R "$SOURCE_CHROME" "$DEST_CHROME"
-        echo "Файлы chrome скопированы в $DEST_CHROME"
+# An exclusive mkdir is both a staging area and a cross-installer lock.
+mkdir "$stage" || die "Проверьте незавершённую установку: $stage"
+trap finish EXIT
+trap 'exit 130' HUP INT TERM
+if (( link )); then
+    if exists "$dest_chrome"; then die "Link требует, чтобы путь $dest_chrome отсутствовал."; fi
+    case "$(uname -s)" in MINGW*|MSYS*) die "Для Junction в Windows используйте install.ps1 -Mode Link." ;; esac
+    ln -s "$source_chrome" "$new_chrome"
+else
+    mkdir "$new_chrome"
+    if exists "$dest_chrome"; then
+        plain_tree "$dest_chrome"
+        cp -Rp "$dest_chrome/." "$new_chrome/"
     fi
+    cp -R "$source_chrome/." "$new_chrome/"
+fi
+if (( settings )); then stage_settings; fi
+
+swapping_chrome=1
+swap "$new_chrome" "$dest_chrome" "$backup_chrome"
+if [[ -f "$new_js" ]]; then
+    cp "$new_js" "$stage/expected-user.js"
+    swapping_js=1
+    swap "$new_js" "$dest_js" "$backup_js"
 fi
 
-if [[ "$WITH_USER_JS" -eq 0 && "$ASSUME_YES" -eq 0 && -f "$SOURCE_USER_JS" ]]; then
-    read -r -p "Установить базовый user.js (включает поддержку CSS и SVG-иконок)? [Y/n] " ans
-    if [[ -z "$ans" || "$ans" =~ ^([yY]|[yY][eE][sS]|д|Д|да|Да)$ ]]; then
-        WITH_USER_JS=1
-    fi
+# Validate the destination before suppressing the rollback in finish().
+if (( link )); then
+    [[ -L "$dest_chrome" && "$(readlink "$dest_chrome")" == "$source_chrome" ]] ||
+        die "Ссылка chrome не указывает на каталог темы: $dest_chrome"
+else
+    [[ -d "$dest_chrome" && ! -L "$dest_chrome" ]] || die "Неверный каталог chrome: $dest_chrome"
 fi
-
-if [[ "$WITH_USER_JS" -eq 1 && -f "$SOURCE_USER_JS" ]]; then
-    DEST_USER_JS="$PROFILE_PATH/user.js"
-    if [[ -f "$DEST_USER_JS" ]]; then
-        BACKUP_USER_JS="$PROFILE_PATH/user.js.backup-$TIMESTAMP"
-        cp "$DEST_USER_JS" "$BACKUP_USER_JS"
-        echo "Сохранена резервная копия user.js: $BACKUP_USER_JS"
-    fi
-    cp "$SOURCE_USER_JS" "$DEST_USER_JS"
-    echo "Установлен файл настроек: $DEST_USER_JS"
+for css in userChrome.css userContent.css; do
+    plain_file "$dest_chrome/$css"
+    cmp -s "$source_chrome/$css" "$dest_chrome/$css" ||
+        die "Проверка установленной таблицы стилей не пройдена: $dest_chrome/$css"
+done
+if (( swapping_js )); then
+    plain_file "$dest_js"
+    cmp -s "$stage/expected-user.js" "$dest_js" ||
+        die "Проверка установленного user.js не пройдена: $dest_js"
 fi
-
-echo "Готово! Перезапустите Firefox, чтобы применить оформление."
+committed=1
+if exists "$backup_chrome"; then echo "Резервная копия chrome: $backup_chrome"; fi
+if exists "$backup_js"; then echo "Резервная копия user.js: $backup_js"; fi
+echo "Готово. Запустите Firefox для применения оформления."
