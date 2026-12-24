@@ -335,6 +335,46 @@ class PowerShell(InstallerCases, unittest.TestCase):
 class Bash(InstallerCases, unittest.TestCase):
     ps = False
 
+    def test_refuses_any_firefox_lock_after_switching_profiles(self):
+        clean = self.profile
+        self.install()
+        clean_before = snapshot(clean)
+        self.profile = self.home / "other profile"
+        self.profile.mkdir()
+        (self.profile / "prefs.js").write_bytes(b"// second profile")
+        # No process inspector is available in this controlled Git Bash case.
+        # An existing marker alone is enough to protect the selected profile.
+        env = self.home / "without-lsof"
+        env.write_text('command() { if [[ $1 == -v && $2 == lsof ]]; then return 1; fi; builtin command "$@"; }\n')
+        self.env["BASH_ENV"] = env.as_posix()
+        for name in ("lock", "parent.lock", ".parentlock"):
+            marker = self.profile / name
+            with self.subTest(marker=name):
+                marker.touch()
+                try:
+                    self.assert_rejected()
+                    self.assertEqual(snapshot(clean), clean_before)
+                finally:
+                    marker.unlink()
+
+    def test_rechecks_lock_before_swapping_profile_files(self):
+        self.seed()
+        before = snapshot(self.profile)
+        hook = self.home / "mark-busy-during-staging"
+        hook.write_text(r"""cp() {
+            command cp "$@" || return
+            if [[ "$#" -eq 3 && "$3" == */.solasfor-browser.install/chrome/ ]]; then
+                touch "$FIXTURE_PROFILE/parent.lock"
+            fi
+        }
+        """)
+        self.env.update(BASH_ENV=hook.as_posix(), FIXTURE_PROFILE=self.profile.as_posix())
+        self.install(ok=False)
+        marker = self.profile / "parent.lock"
+        self.assertTrue(marker.exists(), "the fixture did not mark the profile busy during staging")
+        marker.unlink()
+        self.assertEqual(snapshot(self.profile), before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
