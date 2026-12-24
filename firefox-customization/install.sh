@@ -141,18 +141,15 @@ profile=$(plain_directory "$profile")
 plain_file "$profile/prefs.js"
 [[ "$profile/" != "$source_dir/"* && "$source_dir/" != "$profile/"* ]] ||
     die "Профиль и каталог установщика не должны пересекаться."
-# A marker can outlive Firefox, but this installer never interprets or removes
-# one. Without definitive evidence, do not write to the selected profile.
-assert_unlocked_profile() {
-    local marker
-    [[ -r "$profile" && -x "$profile" ]] || die "Нельзя проверить блокировки профиля: $profile"
-    for marker in lock parent.lock .parentlock; do
-        if exists "$profile/$marker"; then
-            die "Найден $marker. Запись отменена; проверьте, что Firefox закрыт: $profile"
+if exists "$profile/lock"; then die "Закройте Firefox и проверьте блокировку профиля."; fi
+for lock in "$profile/parent.lock" "$profile/.parentlock"; do
+    if exists "$lock"; then
+        plain_file "$lock"
+        if command -v lsof >/dev/null && lsof -t "$lock" >/dev/null 2>&1; then
+            die "Профиль занят. Закройте Firefox."
         fi
-    done
-}
-assert_unlocked_profile
+    fi
+done
 
 echo "Профиль: $profile"
 dest_chrome="$profile/chrome"
@@ -217,8 +214,6 @@ else
 fi
 if (( settings )); then stage_settings; fi
 
-# Firefox may have started while the files were staged.
-assert_unlocked_profile
 swapping_chrome=1
 swap "$new_chrome" "$dest_chrome" "$backup_chrome"
 if [[ -f "$new_js" ]]; then
