@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Browser Tweaks — Ubuntu Light + YouTube
 // @namespace    https://github.com/SolasFor/Browser
-// @version      1.3.0
-// @description  Глобальный шрифт Ubuntu Light, универсальные инструменты браузера и модули YouTube в единой панели
+// @version      1.4.1
+// @description  Выбор шрифта для чтения, инструменты браузера и модули YouTube в единой панели
 // @author       SolasFor
 // @homepageURL  https://github.com/SolasFor/Browser
 // @supportURL   https://github.com/SolasFor/Browser/issues
@@ -29,9 +29,10 @@
     // 0. КОНСТАНТЫ, СРЕДА И МЕНЕДЖЕР СТИЛЕЙ
     // ==========================================
 
-    const SCRIPT_VERSION = '1.3.0';
+    const SCRIPT_VERSION = '1.4.1';
     const FONT_URL = 'https://raw.githubusercontent.com/SolasFor/Browser/main/fonts/Ubuntu%20Light.woff2';
     const FONT_ENABLED_KEY = 'unifiedUbuntuLightEnabled';
+    const FONT_FAMILY_KEY = 'bt_font_family';
     const FONT_EXCLUDED_KEY = 'unifiedUbuntuLightExcludedHosts';
     const FONT_INTENSITY_KEY = 'unifiedUbuntuLightIntensity';
     const FONT_SITE_INTENSITY_KEY = 'unifiedUbuntuLightSiteIntensity';
@@ -56,7 +57,7 @@
         cache: 'retube_clone_translation_cache'
     };
 
-    const host = (location.hostname || '').toLowerCase();
+    const host = location.hostname.toLowerCase().replace(/\.+$/, '');
     const isTopWindow = (() => {
         try { return window.top === window.self; } catch (_) { return false; }
     })();
@@ -108,7 +109,7 @@
     }
 
     // ==========================================
-    // 1. ГЛОБАЛЬНЫЙ МОДУЛЬ ШРИФТА UBUNTU LIGHT
+    // 1. ШРИФТ ДЛЯ ЧТЕНИЯ
     // ==========================================
 
     function resolveFontSource() {
@@ -124,6 +125,37 @@
     }
 
     let fontEnabled = Boolean(gmGet(FONT_ENABLED_KEY, true));
+    const DEFAULT_FONT = 'Ubuntu Light';
+    const FONT_CHOICES = [DEFAULT_FONT, 'system-ui', 'Segoe UI', 'Arial', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Georgia', 'Times New Roman'];
+
+    // Настройка приходит и из JSON. Разрешаем одно имя, без CSS-правил и URL.
+    function normalizeFontName(raw) {
+        if (typeof raw !== 'string') return '';
+        const name = raw.trim().replace(/^(["'])(.+)\1$/, '$2').trim().replace(/ +/g, ' ');
+        if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} _+.'()\-]{0,79}$/u.test(name)) return '';
+        return FONT_CHOICES.find(item => item.toLowerCase() === name.toLowerCase()) || name;
+    }
+
+    let fontFamily = normalizeFontName(gmGet(FONT_FAMILY_KEY, DEFAULT_FONT)) || DEFAULT_FONT;
+
+    function fontStack(family = fontFamily) {
+        if (family === DEFAULT_FONT) return '"Ubuntu Light Custom", "Ubuntu", system-ui, sans-serif';
+        if (family === 'system-ui') return 'system-ui, sans-serif';
+        return `"${family}", system-ui, sans-serif`;
+    }
+
+    // document.fonts.check() возвращает true даже для отсутствующего семейства.
+    // Проверяем выбранное имя с двумя разными резервными шрифтами.
+    function canRenderFamily(family) {
+        if (family === DEFAULT_FONT || family === 'system-ui') return true;
+        const ctx = document.createElement('canvas').getContext('2d');
+        if (!ctx) return false;
+        const width = fallback => {
+            ctx.font = `40px "${family}", ${fallback}`;
+            return ctx.measureText('WiMgj01234').width;
+        };
+        return width('monospace') === width('serif');
+    }
 
     function normalizeHostInput(raw) {
         if (typeof raw !== 'string') return '';
@@ -132,7 +164,10 @@
         val = val.replace(/^\*\./, '').replace(/^\.+/, '');
         try {
             const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(val) ? val : 'https://' + val;
-            const parsed = new URL(candidate).hostname.replace(/\.+$/, '').replace(/^\.+/, '');
+            const url = new URL(candidate);
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+            const parsed = url.hostname.replace(/\.+$/, '').replace(/^\.+/, '');
+            if (!/^\[[a-f0-9:]+\]$/.test(parsed) && !/^[a-z0-9._-]+$/.test(parsed)) return '';
             if (!parsed || /\s/.test(parsed) || parsed.includes('..')) return '';
             if (parsed !== 'localhost' && !parsed.includes('.') && !parsed.startsWith('[')) return '';
             return parsed;
@@ -155,14 +190,7 @@
         }
         return result;
     };
-    const matchesHost = excludedHost => Boolean(excludedHost) && (host === excludedHost || host.endsWith('.' + excludedHost));
-    const isFontExcluded = () => !host || getExcludedHosts().some(matchesHost);
-
-    let fontIntensity = 'strong';
-    {
-        const savedIntensity = gmGet(FONT_INTENSITY_KEY, 'strong');
-        if (savedIntensity === 'soft' || savedIntensity === 'strong') fontIntensity = savedIntensity;
-    }
+    let fontIntensity = gmGet(FONT_INTENSITY_KEY, 'soft') === 'strong' ? 'strong' : 'soft';
 
     function getSiteIntensityMap() {
         const raw = gmGet(FONT_SITE_INTENSITY_KEY, null);
@@ -175,78 +203,100 @@
         return clean;
     }
 
-    function getMatchedSiteIntensityEntry() {
-        if (!host) return null;
-        const map = getSiteIntensityMap();
-        if (map[host]) return { domain: host, intensity: map[host] };
-        let bestDomain = '';
-        let bestVal = null;
-        Object.entries(map).forEach(([domain, val]) => {
-            if (matchesHost(domain) && domain.length > bestDomain.length) {
-                bestDomain = domain;
-                bestVal = val;
+    // Правило поддомена не должно удалять настройку родительского домена.
+    function siteRule(skipCurrent = false) {
+        const modes = getSiteIntensityMap();
+        const exclusions = new Set(getExcludedHosts());
+        let domain = host;
+        while (domain) {
+            if (!skipCurrent || domain !== host) {
+                if (exclusions.has(domain)) return { domain, mode: 'excluded' };
+                if (Object.hasOwn(modes, domain)) return { domain, mode: modes[domain] };
             }
+            const dot = domain.indexOf('.');
+            if (dot < 0) break;
+            domain = domain.slice(dot + 1);
+        }
+        return { domain: '', mode: fontIntensity };
+    }
+
+    const PROTECTED_FONT_SELECTOR = `:is(
+        svg, math, mjx-container, .katex, [class*="mathjax" i], code, pre, kbd, samp, var, tt,
+        .monaco-editor, .cm-editor, .ace_editor, .CodeMirror, .xterm, .terminal,
+        [contenteditable], [role="textbox"], button, select, nav, [role="button"], [role="menu"],
+        [role="img"], [aria-hidden="true"], [data-icon], [class*="icon" i], [class*="glyph" i],
+        [class*="material-symbols" i], .fa, .fas, .fab, .far, .bi, .mdi, [class*="fa-" i]
+    )`;
+
+    let readingObserver;
+    function watchReadingText(targets) {
+        // Для явного font-family сайта повышаем приоритет только у текстовых
+        // блоков. Одиночные глифы и лигатуры иконок не должны попасть под !important.
+        const mark = el => {
+            const prose = Array.prototype.some.call(el.childNodes, n => n.nodeType === 3 && /\p{L}{2,}[\s,.:;!?—-]+\p{L}/u.test(n.data));
+            el.toggleAttribute('data-bt-prose', prose);
+        };
+        const scan = el => {
+            if (el.matches(targets)) mark(el);
+            if (el.childElementCount) el.querySelectorAll(targets).forEach(mark);
+        };
+        scan(document.documentElement);
+        readingObserver = new MutationObserver(records => {
+            const changed = new Set();
+            for (const record of records) {
+                const el = record.target.nodeType === 3 ? record.target.parentElement : record.target;
+                if (el?.matches?.(targets)) changed.add(el);
+                for (const child of record.addedNodes) if (child.nodeType === 1 && child.isConnected) scan(child);
+            }
+            changed.forEach(mark);
         });
-        return bestVal ? { domain: bestDomain, intensity: bestVal } : null;
+        readingObserver.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
     }
-
-    function getEffectiveFontIntensity() {
-        const matched = getMatchedSiteIntensityEntry();
-        return matched ? matched.intensity : fontIntensity;
-    }
-
-    const PROTECTED_FONT_SELECTOR = [
-        'svg', 'svg *',
-        'math', 'math *', 'mjx-container', 'mjx-container *',
-        '.katex', '.katex *', '.MathJax', '.MathJax *', '.MathJax_Display', '.MathJax_Display *',
-        '[class*="mathjax" i]',
-        'code', 'code *', 'pre', 'pre *', 'kbd', 'kbd *', 'samp', 'samp *', 'var', 'tt',
-        '.monaco-editor', '.monaco-editor *', '.cm-editor', '.cm-editor *',
-        '.ace_editor', '.ace_editor *', '.CodeMirror', '.CodeMirror *',
-        '.xterm', '.xterm *', '.terminal', '.terminal *',
-        '[role="img"]', '[data-icon]',
-        '[class*="icon" i]', '[class*="material" i]', '[class*="glyph" i]',
-        '[class*="fa-" i]', '[class*="bi-" i]', '[class*="ri-" i]',
-        '[class*="bx-" i]', '[class*="lucide" i]', '[class*="codicon" i]', '[class*="octicon" i]'
-    ].join(', ');
 
     function applyGlobalFont() {
-        if (!fontEnabled) {
+        if (!document.documentElement) return;
+        if (readingObserver) {
+            readingObserver.disconnect();
+            readingObserver = null;
+            document.querySelectorAll('[data-bt-prose]').forEach(el => el.removeAttribute('data-bt-prose'));
+        }
+        const { mode } = siteRule();
+        if (!fontEnabled || !host || mode === 'excluded') {
             removeManagedStyle('global-font');
             removeManagedStyle('font-face');
             return;
         }
-        if (!managedStyles.has('font-face')) {
+        if (fontFamily !== DEFAULT_FONT) {
+            removeManagedStyle('font-face');
+        } else if (!managedStyles.has('font-face')) {
             setManagedStyle('font-face', `
                 @font-face {
                     font-family: "Ubuntu Light Custom";
                     src: ${resolveFontSource()};
-                    font-weight: 100 500;
+                    font-weight: 300;
+                    unicode-range: U+0020-024F, U+0300-052F, U+1E00-1EFF, U+2000-206F, U+20A0-20CF, U+2116;
                     font-style: normal;
                     font-display: swap;
                 }
             `);
         }
-        if (isFontExcluded()) {
-            removeManagedStyle('global-font');
-            return;
-        }
-        const effectiveIntensity = getEffectiveFontIntensity();
-        const textWeight = effectiveIntensity === 'strong' ? '300' : '350';
-        const boldWeight = effectiveIntensity === 'strong' ? '400' : '500';
+        const reading = 'p, blockquote, figcaption, [role="paragraph"], [itemprop="articleBody"], ytd-comment-view-model #content-text';
+        const targets = mode === 'soft' ? reading : `${reading}, h1, h2, h3, h4, h5, h6, li, dt, dd, td, th, caption, summary, [role="heading"]`;
+        const safe = `:where(:not(${PROTECTED_FONT_SELECTOR}, ${PROTECTED_FONT_SELECTOR} *))`;
+        const prose = `${targets}, :is(article, [role="article"]) div, :is(p, blockquote, figcaption, [role="paragraph"]) span`;
         setManagedStyle('global-font', `
-            body,
-            body :is(p, span, div, a, li, td, th, label, button, input, textarea, select, h1, h2, h3, h4, h5, h6, blockquote, figcaption, summary, legend, small, strong, em, b, i):not(${PROTECTED_FONT_SELECTOR}) {
-                font-family: "Ubuntu Light Custom", "Ubuntu", sans-serif !important;
-                font-weight: ${textWeight} !important;
+            @layer bt-reading {
+                :where(${targets})${safe} {
+                    font-family: ${fontStack()};
+                }
             }
-            body :is(b, strong, h1, h2, h3, h4, h5, h6):not(${PROTECTED_FONT_SELECTOR}) {
-                font-weight: ${boldWeight} !important;
-            }
+            [data-bt-prose]${safe} { font-family: ${fontStack()} !important; }
         `);
+        watchReadingText(prose);
     }
 
-    applyGlobalFont();
+    if (document.documentElement) applyGlobalFont();
+    else document.addEventListener('DOMContentLoaded', applyGlobalFont, { once: true });
 
     // Во вложенных фреймах применяем только шрифт и слушаем его синхронизацию между вкладками,
     // не создавая дубликатов панелей, хоткеев и наблюдателей YouTube.
@@ -258,6 +308,10 @@
                     applyGlobalFont();
                 });
                 GM_addValueChangeListener(FONT_EXCLUDED_KEY, () => applyGlobalFont());
+                GM_addValueChangeListener(FONT_FAMILY_KEY, (_k, _oldV, value) => {
+                    fontFamily = normalizeFontName(value) || DEFAULT_FONT;
+                    applyGlobalFont();
+                });
                 GM_addValueChangeListener(FONT_SITE_INTENSITY_KEY, () => applyGlobalFont());
                 GM_addValueChangeListener(FONT_INTENSITY_KEY, (_k, _oldV, newV) => {
                     if (newV === 'soft' || newV === 'strong') fontIntensity = newV;
@@ -276,460 +330,213 @@
     let shadow = null;
     let osdEl = null;
     let osdTimer = null;
-    let tooltipEl = null;
-    let tooltipTimer = null;
     let panelEl = null;
     let uiRefs = null;
 
     const SHADOW_CSS = `
         :host {
-            all: initial;
-            --bt-font: "Ubuntu Light Custom", "Ubuntu", system-ui, -apple-system, "Segoe UI", sans-serif;
-            --bt-weight: 300;
+            --surface: #202123; --raised: #303135; --line: #3a3b3e;
+            --ink: #f6f5f2; --muted: #b2b2b7; --accent: #ffb472; --danger: #ff9a8e;
+            --ease: cubic-bezier(.18,.82,.22,1);
         }
-        :host([data-custom-font="off"]) {
-            --bt-font: system-ui, -apple-system, "Segoe UI", sans-serif;
-            --bt-weight: 400;
-        }
-        *, *::before, *::after {
-            box-sizing: border-box;
+        *, *::before, *::after { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        ::selection { color: var(--surface); background: var(--accent); }
+        .bt-panel, .bt-osd {
+            position: fixed; direction: ltr; text-align: left; color-scheme: dark;
+            font: 400 14px/1.4 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+            color: var(--ink); background: var(--surface);
+            font-variant-numeric: tabular-nums; max-width: calc(100vw - 16px);
+            box-shadow: 0 18px 56px #0004, 0 4px 12px #0003;
         }
         .bt-osd {
-            position: fixed;
-            top: 76px;
-            left: 50%;
-            transform: translateX(-50%) translateY(-6px);
-            z-index: 2147483647;
-            background: rgba(24, 27, 38, 0.9);
-            color: #eef2f9;
-            padding: 9px 18px;
-            border-radius: 9px;
-            border: 1px solid rgba(155, 172, 205, 0.25);
-            font-family: var(--bt-font);
-            font-weight: var(--bt-weight);
-            font-size: 14px;
-            line-height: 1.35;
-            letter-spacing: 0.01em;
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-            backdrop-filter: blur(10px);
-            -webkit-backdrop-filter: blur(10px);
-            pointer-events: none;
-            opacity: 0;
-            transition: opacity 0.2s ease, transform 0.2s ease;
-            white-space: nowrap;
+            bottom: 26px; left: 50%; z-index: 2; pointer-events: none; width: max-content;
+            font-size: 13px; padding: 10px 16px; border-radius: 10px; overflow-wrap: anywhere;
+            opacity: 0; transform: translate(-50%, 8px);
+            transition: opacity 140ms, transform 220ms var(--ease);
         }
-        .bt-osd.visible {
-            opacity: 1;
-            transform: translateX(-50%) translateY(0);
-        }
-        .bt-osd[data-tone="on"] {
-            border-color: rgba(92, 196, 138, 0.45);
-        }
-        .bt-osd[data-tone="off"] {
-            border-color: rgba(220, 110, 110, 0.45);
-        }
-        .bt-tooltip {
-            position: fixed;
-            z-index: 2147483647;
-            max-width: 340px;
-            padding: 10px 13px;
-            background: rgba(40, 46, 58, 0.92);
-            color: #f0f4fa;
-            border: 1px solid rgba(160, 175, 205, 0.24);
-            border-radius: 10px;
-            font-family: var(--bt-font);
-            font-weight: var(--bt-weight);
-            font-size: 13px;
-            line-height: 1.45;
-            white-space: pre-line;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
-            backdrop-filter: blur(10px);
-            -webkit-backdrop-filter: blur(10px);
-            pointer-events: none;
-            opacity: 0;
-            transform: translateY(-4px);
-            transition: opacity 0.18s ease, transform 0.18s ease;
-            visibility: hidden;
-        }
-        .bt-tooltip.visible {
-            opacity: 1;
-            transform: translateY(0);
-            visibility: visible;
-        }
+        .bt-osd.visible { opacity: 1; transform: translate(-50%, 0); }
+        .bt-osd[data-tone=on] { color: var(--accent); }
         .bt-panel {
-            position: fixed;
-            z-index: 2147483646;
-            width: 334px;
-            max-width: calc(100vw - 16px);
-            max-height: calc(100vh - 16px);
-            display: none;
-            flex-direction: column;
-            background: rgba(26, 29, 38, 0.86);
-            color: #e6ebf4;
-            border: 1px solid rgba(160, 175, 205, 0.26);
-            border-radius: 14px;
-            font-family: var(--bt-font);
-            font-weight: var(--bt-weight);
-            font-size: 13.5px;
-            line-height: 1.4;
-            box-shadow: 0 14px 40px rgba(0, 0, 0, 0.42);
-            backdrop-filter: blur(16px);
-            -webkit-backdrop-filter: blur(16px);
-            overflow: hidden;
-            pointer-events: auto;
+            width: 374px; max-height: min(690px, 100vh - 16px); max-height: min(690px, 100dvh - 16px);
+            display: flex; flex-direction: column; overflow: hidden; border-radius: 18px;
+            visibility: hidden; opacity: 0; pointer-events: none; transform-origin: 80% 0;
+            transform: translateY(-6px) scale(.976);
+            transition: transform 150ms var(--ease), opacity 120ms, visibility 0s 150ms;
         }
         .bt-panel.open {
-            display: flex;
-            animation: btFadeIn 0.18s ease;
+            visibility: visible; pointer-events: auto; opacity: 1; transform: none;
+            transition: transform 260ms var(--ease), opacity 140ms;
         }
-        @keyframes btFadeIn {
-            from { opacity: 0; transform: translateY(-4px); }
-            to { opacity: 1; transform: translateY(0); }
+        button, input, select { margin: 0; border: 0; padding: 0; color: inherit; background: none; font: inherit; }
+        button, select, input[type=checkbox], label { cursor: pointer; }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        :disabled, label:has(:disabled) { cursor: default; }
+        label:has(:disabled), button:disabled { opacity: .56; }
+        svg { width: 18px; height: 18px; flex: none; }
+        header, .row, .actions, .fold, .entry, .identity, .icon-btn, .action { display: flex; align-items: center; gap: 10px; }
+        header { padding: 14px 14px 6px 20px; cursor: grab; touch-action: none; user-select: none; }
+        header:active { cursor: grabbing; }
+        header > svg { color: var(--accent); width: 23px; height: 23px; }
+        header strong { flex: 1; font-size: 16px; font-weight: 600; letter-spacing: -.02em; }
+        .icon-btn { justify-content: center; width: 32px; height: 32px; border-radius: 8px; color: var(--muted); }
+        .icon-btn, .action, .fold, select, [role=tab] { transition: background 140ms, color 140ms, transform 140ms var(--ease); }
+        .icon-btn:hover, .action:hover, select:enabled:hover { color: var(--ink); background: #414247; }
+        .action:active, .icon-btn:active { transform: scale(.96); }
+        kbd { font: inherit; font-size: 12px; color: var(--muted); border: 1px solid #505156; padding: 1px 6px 2px; border-radius: 5px; }
+        [role=tablist] { display: flex; position: relative; margin: 0 20px; border-bottom: 1px solid var(--line); }
+        [role=tab] { flex: 1; height: 41px; color: var(--muted); font-size: 13px; font-weight: 500; }
+        [role=tab]:hover, [role=tab][aria-selected=true], .fold:hover { color: var(--ink); }
+        [role=tab][aria-selected=true] { color: var(--accent); }
+        [role=tab]:focus-visible { outline: none; }
+        [role=tablist]::after {
+            content: ''; position: absolute; bottom: -1px; left: 0; height: 2px; border-radius: 2px;
+            background: var(--accent); width: calc(100% / var(--count)); transform: translateX(var(--offset));
+            transition: transform 270ms var(--ease);
         }
-        .bt-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-shrink: 0;
-            padding: 10px 14px;
-            background: rgba(67, 77, 105, 0.3);
-            border-bottom: 1px solid rgba(160, 175, 205, 0.14);
-            cursor: grab;
-            user-select: none;
+        .body { overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #606066 transparent; }
+        [role=tabpanel] { padding: 4px 20px 16px; overflow-wrap: anywhere; }
+        [role=tabpanel].enter { animation: reveal 235ms var(--ease); }
+        @keyframes reveal { from { opacity: .4; transform: translateX(var(--direction)); } }
+        .section { padding: 12px 0; }
+        .section + .section { border-top: 1px solid var(--line); }
+        .section:last-child { padding-bottom: 0; }
+        .row, .fold { justify-content: space-between; min-height: 42px; padding: 6px 0; }
+        .row > span:first-child, .identity { min-width: 0; }
+        .row:has(input:enabled):hover, .fold:hover { color: var(--accent); }
+        .row { transition: color 140ms; }
+        .identity { flex: 1; gap: 14px; }
+        .identity strong { font-weight: 600; font-size: 16px; letter-spacing: -.015em; }
+        .sample { font: 400 40px/1.15 system-ui; letter-spacing: -.04em; color: var(--accent); max-width: 80px; overflow: hidden; }
+        .preview { font-size: 14px; margin-top: 2px; }
+        .font-form { margin-bottom: 12px; }
+        .font-form .action { flex: none; }
+        .font-error { color: var(--danger); font-size: 12.5px; margin: 3px 0; }
+        .action.font-trigger {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            width: 174px; max-width: 60%; font-weight: 400; flex: none; text-align: left;
         }
-        .bt-header:active {
-            cursor: grabbing;
+        .font-trigger[aria-expanded=true] { box-shadow: inset 0 0 0 1px var(--accent); }
+        .font-trigger svg { color: var(--muted); transition: transform 200ms var(--ease); }
+        .font-trigger[aria-expanded=true] svg { transform: rotate(180deg); }
+        .font-menu {
+            position: absolute; z-index: 1; width: min(234px, 100% - 24px); margin: 0; padding: 5px;
+            background: #28292d; border-radius: 12px; overflow-y: auto; overscroll-behavior: contain;
+            scrollbar-width: thin; scrollbar-color: #ffffff47 transparent;
+            box-shadow: inset 0 0 0 1px #ffffff1f, 0 8px 26px #0005;
+            transform-origin: top right; animation: show-fonts 180ms var(--ease);
         }
-        .bt-title {
-            font-size: 16px;
-            font-weight: 500;
-            color: #eef2f9;
+        .font-menu.above { transform-origin: bottom right; }
+        @keyframes show-fonts { from { opacity: .25; transform: scale(.97); } }
+        .font-menu [role=option] {
+            display: flex; align-items: center; padding: 6px 9px; min-height: 34px; gap: 9px;
+            cursor: pointer; border-radius: 7px; font-size: 13px; transition: background-color 110ms;
         }
-        .bt-grip {
-            font-size: 14px;
-            letter-spacing: -1px;
-            color: rgba(205, 214, 228, 0.5);
+        .font-menu [role=option].highlight { background: #ffffff17; }
+        .font-menu [aria-selected=true] { color: var(--accent); }
+        .font-menu [aria-selected=false] svg { visibility: hidden; }
+        .font-menu svg { margin-left: auto; }
+        .font-menu .letters { text-align: center; width: 32px; font-size: 16px; }
+        .font-menu [role=option]:first-child { margin-bottom: 4px; color: var(--accent); }
+        @supports (backdrop-filter: blur(1px)) {
+            .font-menu { background: rgb(33 34 39 / 96%); backdrop-filter: blur(20px) saturate(135%); }
         }
-        .bt-body {
-            padding: 10px 10px 12px;
-            overflow-y: auto;
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
+        small, .note, .count { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+        .note { margin: 8px 0 2px; }
+        .scope { position: relative; display: flex; margin: 13px 0 0; padding: 3px; background: #161719; border-radius: 10px; }
+        .scope::before {
+            content: ''; position: absolute; inset: 3px 50% 3px 3px; background: #3b3c40; border-radius: 7px;
+            box-shadow: 0 2px 5px #0003; transition: transform 250ms var(--ease);
         }
-        .bt-body > * {
-            flex-shrink: 0;
+        .scope:has(input[value=strong]:checked)::before { transform: translateX(100%); }
+        .scope label { position: relative; text-align: center; flex: 1; font-size: 13px; font-weight: 500; padding: 7px 0; color: var(--muted); }
+        .scope label:has(:checked), .scope label:hover { color: var(--ink); }
+        .scope label:has(:focus-visible) { outline: 2px solid var(--accent); border-radius: 7px; }
+        .scope input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: inherit; }
+        input[type=checkbox] {
+            appearance: none; flex: none; width: 36px; height: 21px; padding: 3px; border-radius: 20px;
+            background: #696b70; transition: background 160ms;
         }
-        .bt-row-check {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            padding: 5px 8px;
-            border-radius: 7px;
-            cursor: pointer;
-            color: #d4dce7;
-            user-select: none;
-            transition: background 0.15s ease;
+        input[type=checkbox]::before {
+            content: ''; display: block; width: 15px; height: 15px; border-radius: 50%; background: white;
+            transition: transform 240ms var(--ease), background 140ms;
         }
-        .bt-row-check:hover {
-            background: rgba(130, 142, 168, 0.15);
+        input[type=checkbox]:checked { background: var(--accent); }
+        input[type=checkbox]:checked::before { transform: translateX(15px); background: #282222; }
+        select, .action, input[type=text] { background: var(--raised); padding: 7px 10px; border-radius: 8px; font-size: 13px; min-height: 34px; }
+        select { max-width: 56%; }
+        option { background: var(--raised); color: var(--ink); }
+        .domain { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; }
+        .fold { width: 100%; text-align: left; }
+        .count { margin-left: auto; }
+        .fold svg { color: var(--muted); transition: transform 240ms var(--ease); }
+        .fold[aria-expanded=true] svg { transform: rotate(180deg); }
+        .drawer { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 240ms var(--ease), visibility 0s 240ms; }
+        .drawer.open { grid-template-rows: 1fr; visibility: visible; transition-delay: 0s; }
+        .drawer > div { overflow: hidden; min-height: 0; }
+        .drawer .row, .entry { font-size: 13px; min-height: 36px; padding: 4px; }
+        .drawer .row { padding-left: 14px; }
+        .drawer kbd { flex-shrink: 0; }
+        .entry > span { flex: 1; min-width: 0; }
+        .actions { padding: 6px 3px; }
+        .action { justify-content: center; flex: 1; gap: 7px; font-weight: 500; }
+        .action svg { width: 16px; height: 16px; }
+        .danger { color: var(--danger); background: transparent; font-size: 13px; padding: 8px 4px; }
+        .danger:hover { color: var(--ink); }
+        input[type=text] { flex: 2; min-width: 0; caret-color: var(--accent); }
+        input::placeholder { color: var(--muted); }
+        .hint { color: var(--muted); display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 9px; }
+        .hint svg { width: 16px; height: 16px; }
+        @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+            .bt-panel, .bt-osd {
+                --raised: rgb(255 255 255 / 9%);
+                --line: rgb(255 255 255 / 14%);
+                --ink: #fff; --muted: #d2d3d8; --accent: #ffc18a; --danger: #ffb2aa;
+                background: linear-gradient(145deg, #ffffff0d, transparent 48%), rgb(19 20 24 / 72%);
+                -webkit-backdrop-filter: blur(26px) saturate(145%) brightness(.84);
+                backdrop-filter: blur(26px) saturate(145%) brightness(.84);
+                box-shadow: inset 0 1px #ffffff29, inset 0 0 0 1px #ffffff17,
+                            0 20px 56px #0003, 0 4px 14px #0002;
+            }
+            .bt-osd { background: rgb(19 20 24 / 81%); }
+            .scope { background: #08090c52; }
+            .scope::before { background: #ffffff28; box-shadow: inset 0 1px #ffffff1a, 0 2px 6px #0002; }
+            kbd { border-color: #ffffff38; }
+            .icon-btn:hover, .action:hover, select:enabled:hover { background: #ffffff26; }
+            option { background: #27282d; }
+            input[type=checkbox]:not(:checked) { background: #ffffff42; }
+            .body { scrollbar-color: #ffffff50 transparent; }
         }
-        .bt-row-check input[type="checkbox"] {
-            width: 15px;
-            height: 15px;
-            margin: 0;
-            accent-color: #8da2cb;
-            cursor: pointer;
-            flex-shrink: 0;
+        @media (prefers-reduced-transparency: reduce) {
+            .bt-panel, .bt-osd { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
+            .font-menu { background: #28292d; backdrop-filter: none; }
         }
-        .bt-row-with-expand {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 4px;
+        @media (max-width: 350px) {
+            [role=tabpanel] { padding-inline: 13px; }
+            [role=tablist] { margin: 0 13px; }
+            header { padding-left: 13px; gap: 7px; }
+            header kbd { display: none; }
+            .identity { gap: 8px; }
+            .sample { font-size: 34px; }
+            .scope label { font-size: 12px; }
         }
-        .bt-row-with-expand .bt-row-check {
-            flex: 1;
-            min-width: 0;
+        @media (max-height: 500px) {
+            .section { padding-block: 7px; }
+            .row, .fold { min-height: 36px; padding-block: 4px; }
+            .scope { margin-top: 7px; }
+            .note, .hint { margin-top: 5px; }
         }
-        .bt-expand-btn {
-            width: 26px;
-            height: 26px;
-            padding: 0;
-            border: 1px solid rgba(150, 165, 195, 0.2);
-            border-radius: 6px;
-            background: rgba(96, 104, 122, 0.25);
-            color: #cdd6e4;
-            font-size: 12px;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-            transition: background 0.15s ease, transform 0.15s ease;
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { transition: none !important; animation: none !important; }
         }
-        .bt-expand-btn:hover {
-            background: rgba(120, 132, 156, 0.4);
-        }
-        .bt-expand-btn[aria-expanded="true"] {
-            transform: rotate(180deg);
-        }
-        .bt-sublist {
-            display: none;
-            flex-direction: column;
-            gap: 2px;
-            margin: 2px 4px 4px 16px;
-            padding: 5px 6px;
-            border-left: 2px solid rgba(140, 160, 200, 0.28);
-            background: rgba(70, 78, 98, 0.14);
-            border-radius: 0 7px 7px 0;
-        }
-        .bt-sublist.open {
-            display: flex;
-        }
-        .bt-sublist.muted {
-            opacity: 0.52;
-        }
-        .bt-sublist .bt-row-check {
-            font-size: 12.5px;
-            padding: 4px 6px;
-        }
-        .bt-select-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            padding: 4px 8px;
-        }
-        .bt-select-label {
-            font-size: 13px;
-            color: #c9d2df;
-            white-space: nowrap;
-        }
-        .bt-select {
-            flex: 1;
-            min-width: 0;
-            padding: 5px 8px;
-            background: rgba(62, 67, 82, 0.72);
-            color: #e6ebf4;
-            border: 1px solid rgba(135, 148, 175, 0.35);
-            border-radius: 6px;
-            font: inherit;
-            font-size: 12.5px;
-            cursor: pointer;
-            outline: none;
-        }
-        .bt-select option {
-            background: #232631;
-            color: #e6ebf4;
-        }
-        .bt-card {
-            margin-top: 6px;
-            padding: 9px 10px;
-            border: 1px solid rgba(150, 165, 195, 0.2);
-            border-radius: 9px;
-            background: rgba(90, 100, 125, 0.12);
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-        }
-        .bt-card-title {
-            font-size: 13.5px;
-            font-weight: 500;
-            color: #e6ebf4;
-        }
-        .bt-note {
-            font-size: 11.5px;
-            line-height: 1.4;
-            color: #9ba5b7;
-        }
-        .bt-btn {
-            padding: 7px 10px;
-            background: rgba(92, 98, 114, 0.42);
-            color: #e4eaf3;
-            border: 1px solid rgba(135, 148, 175, 0.32);
-            border-radius: 6px;
-            font: inherit;
-            font-size: 13px;
-            cursor: pointer;
-            transition: background 0.15s ease;
-        }
-        .bt-btn:hover {
-            background: rgba(112, 120, 140, 0.62);
-        }
-        .bt-btn-danger {
-            background: rgba(135, 75, 75, 0.34);
-            border-color: rgba(175, 105, 105, 0.45);
-            color: #f0dede;
-        }
-        .bt-btn-danger:hover {
-            background: rgba(160, 88, 88, 0.52);
-        }
-        .bt-actions {
-            display: flex;
-            gap: 8px;
-            margin-top: 8px;
-        }
-        .bt-actions .bt-btn {
-            flex: 1;
-        }
-        .bt-font-controls {
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-            transition: opacity 0.15s ease;
-        }
-        .bt-font-controls.disabled {
-            opacity: 0.48;
-        }
-        .bt-btn:disabled, .bt-select:disabled {
-            cursor: not-allowed;
-        }
-        .bt-btn-sm {
-            padding: 5px 9px;
-            font-size: 12px;
-        }
-        .bt-excl-toggle {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 6px;
-            width: 100%;
-            padding: 6px 9px;
-            background: rgba(78, 86, 106, 0.28);
-            color: #d7e0ed;
-            border: 1px solid rgba(145, 160, 190, 0.24);
-            border-radius: 6px;
-            font: inherit;
-            font-size: 12.5px;
-            cursor: pointer;
-            text-align: left;
-            transition: background 0.15s ease;
-        }
-        .bt-excl-toggle:hover {
-            background: rgba(98, 108, 132, 0.44);
-        }
-        .bt-excl-chevron {
-            font-size: 11px;
-            color: #9fb0cb;
-            transition: transform 0.15s ease;
-        }
-        .bt-excl-toggle[aria-expanded="true"] .bt-excl-chevron {
-            transform: rotate(180deg);
-        }
-        .bt-excl-panel {
-            display: none;
-            flex-direction: column;
-            gap: 6px;
-            padding: 7px;
-            border-radius: 7px;
-            background: rgba(42, 47, 60, 0.48);
-            border: 1px solid rgba(140, 155, 185, 0.18);
-        }
-        .bt-excl-panel.open {
-            display: flex;
-        }
-        .bt-excl-form {
-            display: flex;
-            gap: 5px;
-        }
-        .bt-input {
-            flex: 1;
-            min-width: 0;
-            padding: 5px 8px;
-            background: rgba(28, 32, 42, 0.78);
-            color: #e6ebf4;
-            border: 1px solid rgba(135, 148, 175, 0.35);
-            border-radius: 6px;
-            font: inherit;
-            font-size: 12px;
-            outline: none;
-        }
-        .bt-input::placeholder {
-            color: #8590a4;
-        }
-        .bt-input:focus {
-            border-color: rgba(150, 176, 224, 0.68);
-        }
-        .bt-excl-list {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-            max-height: 142px;
-            overflow-y: auto;
-        }
-        .bt-excl-empty {
-            padding: 6px 4px;
-            font-size: 12px;
-            color: #8f9ab0;
-            text-align: center;
-        }
-        .bt-excl-item {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 6px;
-            padding: 4px 7px;
-            border-radius: 5px;
-            background: rgba(74, 82, 102, 0.26);
-            border: 1px solid rgba(140, 155, 185, 0.15);
-        }
-        .bt-excl-item-info {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            min-width: 0;
-            flex: 1;
-        }
-        .bt-excl-domain {
-            font-size: 12px;
-            color: #dce4f0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        .bt-excl-badge {
-            flex-shrink: 0;
-            padding: 1px 5px;
-            border-radius: 4px;
-            font-size: 10.5px;
-            background: rgba(112, 152, 224, 0.22);
-            color: #a9c7ff;
-            border: 1px solid rgba(128, 166, 232, 0.3);
-        }
-        .bt-excl-remove {
-            width: 20px;
-            height: 20px;
-            padding: 0;
-            flex-shrink: 0;
-            border: 1px solid rgba(175, 115, 115, 0.3);
-            border-radius: 4px;
-            background: rgba(135, 75, 75, 0.25);
-            color: #f0d6d6;
-            font: inherit;
-            font-size: 13px;
-            line-height: 1;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            transition: background 0.15s ease;
-        }
-        .bt-excl-remove:hover {
-            background: rgba(170, 90, 90, 0.55);
-        }
-        .bt-backup-row {
-            display: flex;
-            gap: 6px;
-        }
-        .bt-backup-row .bt-btn {
-            flex: 1;
+        @media (forced-colors: active) {
+            .font-menu [role=option].highlight { outline: 1px solid Highlight; }
+            .bt-panel, .bt-osd { background: Canvas; color: CanvasText; backdrop-filter: none; }
+            input[type=checkbox] { appearance: auto; }
+            input[type=checkbox]::before { display: none; }
+            [role=tab][aria-selected=true], .scope label:has(:checked) { text-decoration: underline; }
         }
     `;
-
-    function syncHostFontState() {
-        if (uiHost) uiHost.setAttribute('data-custom-font', fontEnabled ? 'on' : 'off');
-    }
 
     function ensureShadowHost() {
         if (shadow && uiHost && uiHost.isConnected) return shadow;
@@ -740,7 +547,6 @@
             uiHost = document.createElement('div');
             uiHost.id = 'browser-tweaks-root';
             uiHost.style.cssText = 'all:initial;position:fixed;top:0;left:0;width:0;height:0;z-index:2147483646;pointer-events:none;';
-            syncHostFontState();
             shadow = uiHost.attachShadow({ mode: 'open' });
             const style = document.createElement('style');
             style.textContent = SHADOW_CSS;
@@ -769,140 +575,6 @@
         }, 1600);
     }
 
-    function showTooltip(text, cursorX, cursorY) {
-        const root = ensureShadowHost();
-        if (!root || !text) return;
-        if (!tooltipEl) {
-            tooltipEl = document.createElement('div');
-            tooltipEl.className = 'bt-tooltip';
-            root.appendChild(tooltipEl);
-        }
-        tooltipEl.textContent = text;
-        tooltipEl.classList.remove('visible');
-        tooltipEl.style.left = '0px';
-        tooltipEl.style.top = '0px';
-
-        const rect = tooltipEl.getBoundingClientRect();
-        const margin = 14;
-        let left = cursorX - rect.width / 2;
-        let top = cursorY + margin;
-        if (left < 8) left = 8;
-        if (left + rect.width > window.innerWidth - 8) left = window.innerWidth - rect.width - 8;
-        if (top + rect.height > window.innerHeight - 8) top = Math.max(8, cursorY - rect.height - margin);
-
-        tooltipEl.style.left = Math.round(left) + 'px';
-        tooltipEl.style.top = Math.round(top) + 'px';
-        requestAnimationFrame(() => {
-            if (tooltipEl) tooltipEl.classList.add('visible');
-        });
-    }
-
-    function hideTooltip() {
-        if (tooltipTimer) {
-            clearTimeout(tooltipTimer);
-            tooltipTimer = null;
-        }
-        if (tooltipEl) tooltipEl.classList.remove('visible');
-    }
-
-    function renderExcludedHostsList() {
-        if (!uiRefs || !uiRefs.exclList) return;
-        const hosts = getExcludedHosts();
-        if (uiRefs.exclToggleText) {
-            uiRefs.exclToggleText.textContent = `Исключённые сайты (${hosts.length})`;
-        }
-        if (uiRefs.exclClearBtn) {
-            uiRefs.exclClearBtn.style.display = hosts.length ? '' : 'none';
-        }
-        uiRefs.exclList.textContent = '';
-        if (!hosts.length) {
-            const empty = document.createElement('div');
-            empty.className = 'bt-excl-empty';
-            empty.textContent = 'Список исключений пуст';
-            uiRefs.exclList.appendChild(empty);
-            return;
-        }
-        hosts.forEach(domain => {
-            const item = document.createElement('div');
-            item.className = 'bt-excl-item';
-
-            const info = document.createElement('div');
-            info.className = 'bt-excl-item-info';
-
-            const domainSpan = document.createElement('span');
-            domainSpan.className = 'bt-excl-domain';
-            domainSpan.title = domain;
-            domainSpan.textContent = domain;
-            info.appendChild(domainSpan);
-
-            if (host && matchesHost(domain)) {
-                const badge = document.createElement('span');
-                badge.className = 'bt-excl-badge';
-                badge.textContent = 'этот сайт';
-                info.appendChild(badge);
-            }
-
-            const removeBtn = document.createElement('button');
-            removeBtn.type = 'button';
-            removeBtn.className = 'bt-excl-remove';
-            removeBtn.title = 'Удалить из исключений';
-            removeBtn.setAttribute('aria-label', 'Удалить ' + domain);
-            removeBtn.textContent = '×';
-            removeBtn.addEventListener('click', () => removeExcludedHost(domain, true));
-
-            item.append(info, removeBtn);
-            uiRefs.exclList.appendChild(item);
-        });
-    }
-
-    function getCurrentSiteFontMode() {
-        if (!host) return 'default';
-        if (isFontExcluded()) return 'excluded';
-        const matched = getMatchedSiteIntensityEntry();
-        return matched ? matched.intensity : 'default';
-    }
-
-    function setCurrentSiteFontMode(mode, showFeedback = true) {
-        if (!host) return;
-        const hosts = getExcludedHosts();
-        const siteMap = getSiteIntensityMap();
-
-        if (mode === 'excluded') {
-            Object.keys(siteMap).forEach(d => { if (matchesHost(d)) delete siteMap[d]; });
-            gmSet(FONT_SITE_INTENSITY_KEY, siteMap);
-            if (!hosts.some(matchesHost)) {
-                gmSet(FONT_EXCLUDED_KEY, [...new Set([...hosts, host])]);
-            }
-            applyGlobalFont();
-            syncFontUI();
-            if (showFeedback) showOSD(`Ubuntu Light: выключен для ${host}`, 'off');
-            return;
-        }
-
-        const nextHosts = hosts.filter(x => !matchesHost(x));
-        if (nextHosts.length !== hosts.length) {
-            gmSet(FONT_EXCLUDED_KEY, nextHosts);
-        }
-
-        Object.keys(siteMap).forEach(d => { if (matchesHost(d)) delete siteMap[d]; });
-        if (mode === 'soft' || mode === 'strong') {
-            siteMap[host] = mode;
-            gmSet(FONT_SITE_INTENSITY_KEY, siteMap);
-            applyGlobalFont();
-            syncFontUI();
-            if (showFeedback) {
-                const label = mode === 'soft' ? 'мягкая' : 'выраженная';
-                showOSD(`Ubuntu Light (${label}) для ${host}`, 'on');
-            }
-            return;
-        }
-
-        gmSet(FONT_SITE_INTENSITY_KEY, siteMap);
-        applyGlobalFont();
-        syncFontUI();
-        if (showFeedback) showOSD(`Ubuntu Light: по умолчанию для ${host}`, 'on');
-    }
-
     const PANEL_HOTKEYS = {
         F2: {
             label: 'F2',
@@ -925,43 +597,73 @@
     let panelHotkey = 'F2';
     {
         const savedHotkey = gmGet(PANEL_HOTKEY_KEY, 'F2');
-        if (PANEL_HOTKEYS[savedHotkey]) panelHotkey = savedHotkey;
+        if (Object.hasOwn(PANEL_HOTKEYS, savedHotkey)) panelHotkey = savedHotkey;
     }
 
     function getPanelHotkeyLabel() {
         return (PANEL_HOTKEYS[panelHotkey] || PANEL_HOTKEYS.F2).label;
     }
 
-    function syncFontUI() {
-        syncHostFontState();
-        if (!uiRefs) return;
-        const excluded = isFontExcluded();
-        if (uiRefs.fontEnabledCb) {
-            uiRefs.fontEnabledCb.checked = fontEnabled;
-        }
-        if (uiRefs.fontControlsWrap) {
-            uiRefs.fontControlsWrap.classList.toggle('disabled', !fontEnabled);
-        }
-        if (uiRefs.excludeBtn) {
-            uiRefs.excludeBtn.disabled = !fontEnabled;
-            uiRefs.excludeBtn.textContent = excluded ? 'Включить на этом сайте' : 'Исключить этот сайт';
-        }
-        if (uiRefs.intensitySelect) {
-            uiRefs.intensitySelect.disabled = !fontEnabled;
-            uiRefs.intensitySelect.value = fontIntensity;
-        }
-        if (uiRefs.siteModeSelect) {
-            uiRefs.siteModeSelect.disabled = !fontEnabled || !host;
-            uiRefs.siteModeSelect.value = getCurrentSiteFontMode();
-        }
-        if (uiRefs.fontNote) {
-            uiRefs.fontNote.textContent = fontEnabled
-                ? 'Защищены формулы KaTeX/MathJax, код и терминалы. Alt + Shift + F — выкл. везде; Alt + Shift + U — исключить сайт.'
-                : 'Кастомный шрифт полностью выключен на всех сайтах и в панели. Alt + Shift + F — включить обратно.';
-        }
-        renderExcludedHostsList();
+    function setSiteMode(mode) {
+        if (!host) return;
+        const modes = getSiteIntensityMap();
+        const exclusions = getExcludedHosts().filter(domain => domain !== host);
+        if (mode === 'excluded') exclusions.push(host);
+        else if (mode === 'default') delete modes[host];
+        else modes[host] = mode;
+        gmSet(FONT_SITE_INTENSITY_KEY, modes);
+        gmSet(FONT_EXCLUDED_KEY, exclusions);
+        applyGlobalFont();
+        syncFontUI();
     }
 
+    function syncFontUI() {
+        if (!uiRefs) return;
+        const { domain, mode } = siteRule();
+        const active = fontEnabled && host && mode !== 'excluded';
+        uiRefs.font.checked = fontEnabled;
+        const custom = !FONT_CHOICES.includes(fontFamily);
+        uiRefs.family.disabled = !fontEnabled;
+        uiRefs.familyLabel.textContent = fontFamily === 'system-ui' ? 'Системный' : fontFamily;
+        uiRefs.family.title = uiRefs.familyLabel.textContent;
+        uiRefs.family.setAttribute('aria-label', 'Гарнитура: ' + uiRefs.familyLabel.textContent);
+        uiRefs.closeFonts();
+        uiRefs.fontForm.hidden = !fontEnabled || !custom;
+        uiRefs.localName.value = custom ? fontFamily : '';
+        uiRefs.localName.setCustomValidity('');
+        uiRefs.fontError.textContent = active && !canRenderFamily(fontFamily)
+            ? `Шрифт «${fontFamily}» недоступен. Сейчас используется системный.` : '';
+        uiRefs.sample.style.fontFamily = uiRefs.preview.style.fontFamily = active ? fontStack() : '';
+        uiRefs.preview.textContent = !fontEnabled ? 'Выключен на всех сайтах' : active ? 'Пример текста · 123' : 'Здесь шрифт сайта';
+        for (const input of uiRefs.scope.querySelectorAll('input')) {
+            input.checked = input.value === fontIntensity;
+            input.disabled = !fontEnabled;
+        }
+        uiRefs.scopeNote.textContent = fontIntensity === 'soft'
+            ? 'Абзацы, цитаты и подписи к иллюстрациям.'
+            : 'Также заголовки, списки и таблицы.';
+        uiRefs.site.disabled = !fontEnabled || !host;
+        uiRefs.site.options[0].textContent = siteRule(true).domain ? 'Наследовать' : 'Как везде';
+        uiRefs.site.value = domain && domain === host ? mode : 'default';
+        uiRefs.inherited.textContent = domain && domain !== host
+            ? `${mode === 'excluded' ? 'Шрифт сайта' : mode === 'soft' ? 'Для чтения' : 'Расширенный'} · ${domain}` : '';
+        const hosts = getExcludedHosts();
+        uiRefs.count.textContent = String(hosts.length);
+        uiRefs.clear.hidden = !hosts.length;
+        uiRefs.list.replaceChildren();
+        if (!hosts.length) uiRefs.list.append(node('div', 'note', 'Исключений пока нет.'));
+        for (const name of hosts) {
+            const entry = node('div', 'entry');
+            const text = node('span', '', name);
+            if (domain === name && mode === 'excluded') text.append(node('small', '', 'Действует здесь'));
+            const remove = iconButton('close', 'Удалить ' + name, () => {
+                removeExcludedHost(name);
+                uiRefs.exclInput.focus({ preventScroll: true });
+            });
+            entry.append(text, remove);
+            uiRefs.list.append(entry);
+        }
+    }
     function addExcludedHost(rawInput, showFeedback = true) {
         const normalized = normalizeHostInput(rawInput);
         if (!normalized) {
@@ -1007,10 +709,10 @@
         gmSet(FONT_ENABLED_KEY, fontEnabled);
         applyGlobalFont();
         syncFontUI();
-        if (isYouTube && ytSettings.translateComments) applyTranslateUIStyle();
+
         if (showFeedback) {
             showOSD(
-                fontEnabled ? 'Кастомный шрифт: ВКЛЮЧЁН глобально' : 'Кастомный шрифт: полностью ВЫКЛЮЧЕН',
+                fontEnabled ? 'Замена шрифта включена' : 'Замена шрифта выключена',
                 fontEnabled ? 'on' : 'off'
             );
         }
@@ -1021,35 +723,21 @@
         return setGlobalFontEnabled(!fontEnabled, showFeedback);
     }
 
-    function toggleFontExclusion(showFeedback = true) {
-        if (!fontEnabled) {
-            if (showFeedback) {
-                showOSD('Кастомный шрифт выключен глобально (Alt + Shift + F — включить)', 'off');
-            }
-            return true;
-        }
-        if (!host) return true;
-        const excluded = isFontExcluded();
-        const hosts = getExcludedHosts();
-        const next = excluded ? hosts.filter(x => !matchesHost(x)) : [...hosts, host];
-        gmSet(FONT_EXCLUDED_KEY, [...new Set(next)]);
-        const nowExcluded = isFontExcluded();
-        applyGlobalFont();
-        syncFontUI();
-        if (showFeedback) {
-            showOSD(
-                nowExcluded ? `Ubuntu Light: выключен для ${host}` : `Ubuntu Light: включён для ${host}`,
-                nowExcluded ? 'off' : 'on'
-            );
-        }
-        return nowExcluded;
+    function toggleFontExclusion() {
+        if (!fontEnabled) return showOSD('Сначала включите замену шрифта: Alt + Shift + F');
+        if (!host) return;
+        if (siteRule().mode !== 'excluded') return addExcludedHost(host);
+        // При возврате сайта восстанавливаем его прежний режим. Если исключён
+        // родитель, включаем шрифт локально, не затрагивая соседние поддомены.
+        if (siteRule(true).mode === 'excluded') setSiteMode(getSiteIntensityMap()[host] || fontIntensity);
+        else removeExcludedHost(host, false);
+        showOSD(`Замена шрифта включена для ${host}`, 'on');
     }
 
     function clampPanelPosition() {
         if (!panelEl || !panelEl.classList.contains('open')) return;
-        const rect = panelEl.getBoundingClientRect();
-        const width = rect.width || 334;
-        const height = rect.height || 260;
+        const width = panelEl.offsetWidth;
+        const height = panelEl.offsetHeight;
         const maxLeft = Math.max(8, window.innerWidth - width - 8);
         const maxTop = Math.max(8, window.innerHeight - height - 8);
         const currentLeft = Number.parseFloat(panelEl.style.left);
@@ -1062,38 +750,23 @@
     }
 
     function makeDraggable(panel, handle) {
-        let dragState = null;
-
-        function onMove(e) {
-            if (!dragState) return;
-            const maxLeft = Math.max(8, window.innerWidth - panel.offsetWidth - 8);
-            const maxTop = Math.max(8, window.innerHeight - panel.offsetHeight - 8);
-            const left = Math.min(maxLeft, Math.max(8, e.clientX - dragState.offsetX));
-            const top = Math.min(maxTop, Math.max(8, e.clientY - dragState.offsetY));
-            panel.style.left = Math.round(left) + 'px';
-            panel.style.top = Math.round(top) + 'px';
-            panel.style.right = 'auto';
-        }
-
-        function onUp() {
-            if (dragState) {
-                gmSet(PANEL_POS_KEY, {
-                    left: Number.parseFloat(panel.style.left) || 24,
-                    top: Number.parseFloat(panel.style.top) || 72
-                });
-            }
-            dragState = null;
-            window.removeEventListener('mousemove', onMove, true);
-            window.removeEventListener('mouseup', onUp, true);
-        }
-
-        handle.addEventListener('mousedown', e => {
-            if (e.button !== 0) return;
+        let drag;
+        handle.addEventListener('pointerdown', e => {
+            if (!e.isPrimary || e.button !== 0 || e.target.closest('button')) return;
             e.preventDefault();
-            const rect = panel.getBoundingClientRect();
-            dragState = { offsetX: e.clientX - rect.left, offsetY: e.clientY - rect.top };
-            window.addEventListener('mousemove', onMove, true);
-            window.addEventListener('mouseup', onUp, true);
+            handle.setPointerCapture(e.pointerId);
+            drag = { id: e.pointerId, x: e.clientX - panel.offsetLeft, y: e.clientY - panel.offsetTop };
+        });
+        handle.addEventListener('pointermove', e => {
+            if (drag?.id !== e.pointerId) return;
+            panel.style.left = e.clientX - drag.x + 'px';
+            panel.style.top = e.clientY - drag.y + 'px';
+            clampPanelPosition();
+        });
+        handle.addEventListener('lostpointercapture', e => {
+            if (drag?.id !== e.pointerId) return;
+            drag = null;
+            gmSet(PANEL_POS_KEY, { left: panel.offsetLeft, top: panel.offsetTop });
         });
     }
 
@@ -1101,16 +774,11 @@
     // 3. СОСТОЯНИЕ ГЛОБАЛЬНЫХ ИНСТРУМЕНТОВ И YOUTUBE
     // ==========================================
 
+    const pipSupported = Boolean(document.pictureInPictureEnabled) || 'webkitSetPresentationMode' in HTMLVideoElement.prototype;
     const DEFAULT_GLOBAL_SETTINGS = {
         globalVideoSpeed: false,
         globalPiPHotkey: false,
         cleanTrackingUrl: false
-    };
-
-    const GLOBAL_TOOLTIPS = {
-        globalVideoSpeed: 'Включает управление скоростью любого HTML5-видео на всех сайтах:\n• Shift + колесо мыши над плеером\n• Ctrl + ↑ / ↓ / 0 с клавиатуры',
-        globalPiPHotkey: 'Переключает режим «Картинка в картинке» (Picture-in-Picture) для активного видео клавишами Alt + P.',
-        cleanTrackingUrl: 'Тихо удаляет трекинговые параметры (utm_*, fbclid, yclid, gclid, igshid, si на YouTube) из адресной строки и копируемых ссылок без перезагрузки.'
     };
 
     let globalSettings = Object.assign({}, DEFAULT_GLOBAL_SETTINGS);
@@ -1157,20 +825,6 @@
         hd2160: '4K (2160p)'
     };
 
-    const TOOLTIPS = {
-        smoothAnim: 'Добавляет плавные переходы прозрачности и цвета для контейнеров YouTube без рывков геометрии.',
-        hideElements: 'Скрывает выбранные группы лишних элементов интерфейса и плеера.\nНажмите кнопку «▾» справа, чтобы настроить отдельные категории.',
-        wheelSpeed: 'Позволяет менять скорость воспроизведения видео прокруткой колеса мыши над плеером при зажатом Shift.',
-        translateComments: 'Добавляет кнопку «Перевести» под комментариями на иностранных языках (Google Translate с кэшем).',
-        compactMode: 'Уменьшает отступы сетки видео, комментариев и высоту верхней шапки YouTube.',
-        autoQuality: 'Автоматически выбирает заданное качество (или ближайшее доступное) при открытии каждого ролика.',
-        speedHotkeys: 'Горячие клавиши во время просмотра ролика:\n• Ctrl + ↑ — ускорить\n• Ctrl + ↓ — замедлить\n• Ctrl + 0 — вернуть 1.00×',
-        videoScreenshot: 'Добавляет кнопку камеры в плеер YouTube и сочетание Alt + Shift + S для сохранения чистого кадра видео в нативном разрешении (PNG + буфер обмена).',
-        autoTheater: 'Автоматически раскрывает широкий плеер (режим кинотеатра) при открытии видео на YouTube.',
-        focusMode: 'Скрывает правую колонку рекомендаций (#related) и конечные заставки во время просмотра, чтобы ничего не отвлекало.',
-        rememberChannelSpeed: 'Запоминает выбранную скорость отдельно для каждого канала YouTube и автоматически восстанавливает её на новых роликах автора.'
-    };
-
     let ytSettings = Object.assign({}, DEFAULT_YT_SETTINGS);
     let selectedQuality = 'hd1080';
     let speedStep = 0.25;
@@ -1187,7 +841,7 @@
                 gmSet(YT_SETTINGS_KEY, Object.assign({}, DEFAULT_YT_SETTINGS, JSON.parse(rawSettings)));
             }
             const rawQuality = localStorage.getItem(LEGACY_KEYS.quality);
-            if (rawQuality && QUALITY_MAP[rawQuality] && gmGet(YT_QUALITY_KEY, null) === null) {
+            if (rawQuality && Object.hasOwn(QUALITY_MAP, rawQuality) && gmGet(YT_QUALITY_KEY, null) === null) {
                 gmSet(YT_QUALITY_KEY, rawQuality);
             }
             const rawStep = Number(localStorage.getItem(LEGACY_KEYS.speedStep));
@@ -1217,7 +871,7 @@
             ytSettings = Object.assign({}, DEFAULT_YT_SETTINGS, storedSettings);
         }
         const storedQuality = gmGet(YT_QUALITY_KEY, 'hd1080');
-        if (QUALITY_MAP[storedQuality]) selectedQuality = storedQuality;
+        if (Object.hasOwn(QUALITY_MAP, storedQuality)) selectedQuality = storedQuality;
         const storedStep = Number(gmGet(YT_SPEED_STEP_KEY, 0.25));
         if ([0.05, 0.1, 0.25, 0.5].includes(storedStep)) speedStep = storedStep;
     }
@@ -1228,8 +882,10 @@
 
     function applySmoothAnimations() {
         setManagedStyle('yt-smooth', `
-            #columns, #primary, #secondary, ytd-comments, ytd-rich-item-renderer, ytd-compact-video-renderer {
+            @media (prefers-reduced-motion: no-preference) {
+              #columns, #primary, #secondary, ytd-comments, ytd-rich-item-renderer, ytd-compact-video-renderer {
                 transition: opacity 0.22s ease, background-color 0.22s ease !important;
+              }
             }
         `);
     }
@@ -1678,18 +1334,36 @@
         speedHotkeyHandler = null;
     }
 
+    // SmoothScroll разбивает один щелчок на серию событий с инерцией.
+    // Считаем паузу от последнего события, а не от первого шага.
+    function wheelSteps() {
+        let previousTarget = null;
+        let direction = 0;
+        let lastEvent = -Infinity;
+        return (target, deltaY) => {
+            const next = Math.sign(deltaY);
+            const now = performance.now();
+            const tail = previousTarget === target && direction === next && now - lastEvent < 95;
+            lastEvent = now;
+            direction = next;
+            previousTarget = target;
+            return tail ? 0 : next;
+        };
+    }
+
     function applyWheelSpeed() {
         if (wheelSpeedHandler) return;
+        const step = wheelSteps();
         wheelSpeedHandler = function (e) {
-            if (!e.shiftKey) return;
+            if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || !e.deltaY) return;
             const composed = typeof e.composedPath === 'function' ? e.composedPath() : null;
             if (uiHost && composed && composed.includes(uiHost)) return;
             const video = findVideoAtPoint(e.clientX, e.clientY, e.target);
             if (!video) return;
             e.preventDefault();
-            e.stopPropagation();
-            const delta = e.deltaY > 0 ? -speedStep : speedStep;
-            applyPlaybackRate(video, (video.playbackRate || 1) + delta, true);
+            e.stopImmediatePropagation();
+            const ticks = step(video, e.deltaY);
+            if (ticks) applyPlaybackRate(video, video.playbackRate - ticks * speedStep, true);
         };
         window.addEventListener('wheel', wheelSpeedHandler, { passive: false, capture: true });
     }
@@ -2066,7 +1740,7 @@
         const wantHotkeys = (isYouTube && ytSettings.speedHotkeys) || globalSettings.globalVideoSpeed;
         if (wantWheel) applyWheelSpeed(); else removeWheelSpeed();
         if (wantHotkeys) applySpeedHotkeys(); else removeSpeedHotkeys();
-        if (globalSettings.globalPiPHotkey) applyPiPHotkey(); else removePiPHotkey();
+        if (globalSettings.globalPiPHotkey && pipSupported) applyPiPHotkey(); else removePiPHotkey();
     }
 
     function syncGlobalFeatures() {
@@ -2138,30 +1812,26 @@
     }
 
     function applyTranslateUIStyle() {
-        const uiFont = fontEnabled
-            ? 'font-family: "Ubuntu Light Custom", "Ubuntu", sans-serif; font-weight: 300;'
-            : 'font-family: Roboto, Arial, system-ui, sans-serif; font-weight: 400;';
         setManagedStyle('yt-translate-ui', `
             .retube-translate-wrapper { margin-top: 6px; }
             .retube-translate-btn {
                 display: inline-block; padding: 3px 10px; font-size: 12px;
-                ${uiFont}
-                background: rgba(96, 100, 110, 0.37); color: rgb(201, 208, 211);
-                border: 1px solid rgb(72, 75, 91); border-radius: 10px; cursor: pointer;
-                transition: background 0.2s ease, color 0.2s ease;
+                font-family: Roboto, system-ui, sans-serif;
+                background: var(--yt-spec-badge-chip-background, #8882); color: var(--yt-spec-text-primary, inherit);
+                border: 0; border-radius: 8px; cursor: pointer;
             }
-            .retube-translate-btn:hover { background: rgba(96, 100, 110, 0.62); color: #fff; }
+            .retube-translate-btn:hover { background: var(--yt-spec-10-percent-layer, #8884); }
             .retube-translation-box {
                 display: none; margin-top: 8px; padding: 10px 12px;
-                background: rgba(87, 133, 186, 0.12); border-left: 3px solid rgba(122, 163, 212, 0.7);
-                border-radius: 6px; font-size: 14px; line-height: 1.5; color: #ddd;
-                white-space: pre-wrap; ${uiFont}
+                background: var(--yt-spec-badge-chip-background, #8882); overflow-wrap: anywhere;
+                border-radius: 8px; font-size: 14px; line-height: 1.5; color: var(--yt-spec-text-primary, inherit);
+                white-space: pre-wrap; font-family: Roboto, system-ui, sans-serif;
             }
         `);
     }
 
     function scanCommentsForTranslation() {
-        applyTranslateUIStyle();
+        if (!managedStyles.has('yt-translate-ui')) applyTranslateUIStyle();
 
         const comments = document.querySelectorAll('ytd-comment-view-model #content-text, ytd-comment-renderer #content-text');
         comments.forEach(textEl => {
@@ -2302,7 +1972,7 @@
         });
 
         const rawQuality = isYouTube ? selectedQuality : gmGet(YT_QUALITY_KEY, 'hd1080');
-        const exportedQuality = QUALITY_MAP[rawQuality] ? rawQuality : 'hd1080';
+        const exportedQuality = Object.hasOwn(QUALITY_MAP, rawQuality) ? rawQuality : 'hd1080';
 
         const exportedSpeedStep = [0.05, 0.1, 0.25, 0.5].includes(speedStep) ? speedStep : 0.25;
 
@@ -2318,6 +1988,7 @@
             exportedAt: new Date().toISOString(),
             font: {
                 enabled: fontEnabled,
+                family: fontFamily,
                 intensity: fontIntensity,
                 excludedHosts: getExcludedHosts(),
                 siteIntensity: getSiteIntensityMap()
@@ -2377,8 +2048,8 @@
             panelEl.style.top = Math.round(Number(pos.top)) + 'px';
             panelEl.style.right = 'auto';
         } else {
-            panelEl.style.left = Math.max(16, window.innerWidth - 356) + 'px';
-            panelEl.style.top = '72px';
+            panelEl.style.left = Math.max(8, window.innerWidth - panelEl.offsetWidth - 22) + 'px';
+            panelEl.style.top = '32px';
             panelEl.style.right = 'auto';
         }
         clampPanelPosition();
@@ -2391,6 +2062,12 @@
         let recognizedCount = 0;
 
         if (data.font && typeof data.font === 'object' && !Array.isArray(data.font)) {
+            const family = normalizeFontName(data.font.family);
+            if (family) {
+                fontFamily = family;
+                gmSet(FONT_FAMILY_KEY, family);
+                recognizedCount++;
+            }
             if (typeof data.font.enabled === 'boolean') {
                 fontEnabled = data.font.enabled;
                 gmSet(FONT_ENABLED_KEY, fontEnabled);
@@ -2456,7 +2133,7 @@
                     recognizedCount++;
                 }
             }
-            if (QUALITY_MAP[data.youtube.quality]) {
+            if (Object.hasOwn(QUALITY_MAP, data.youtube.quality)) {
                 selectedQuality = data.youtube.quality;
                 gmSet(YT_QUALITY_KEY, selectedQuality);
                 recognizedCount++;
@@ -2498,7 +2175,7 @@
                     recognizedCount++;
                 }
             }
-            if (typeof data.ui.panelHotkey === 'string' && PANEL_HOTKEYS[data.ui.panelHotkey]) {
+            if (typeof data.ui.panelHotkey === 'string' && Object.hasOwn(PANEL_HOTKEYS, data.ui.panelHotkey)) {
                 panelHotkey = data.ui.panelHotkey;
                 gmSet(PANEL_HOTKEY_KEY, panelHotkey);
                 recognizedCount++;
@@ -2515,8 +2192,6 @@
         syncGlobalToolsUI();
         if (isYouTube) {
             syncYouTubeFeatures();
-            syncYouTubeUI();
-            if (ytSettings.translateComments) applyTranslateUIStyle();
             if (ytSettings.autoQuality) setPreferredQuality();
             if (ytSettings.rememberChannelSpeed) scheduleChannelSpeedRestore();
         }
@@ -2579,564 +2254,535 @@
     // 5. ЛЕНИВЫЙ РЕНДЕР ПАНЕЛИ НАСТРОЕК (SHADOW DOM)
     // ==========================================
 
+    function node(tag, className = '', text = '') {
+        const el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text) el.textContent = text;
+        return el;
+    }
+
+    const icons = {
+        check: 'M5 12l4 4L19 6',
+        sliders: 'M3 7h3m6 0h9M9 4a3 3 0 1 1 0 6 3 3 0 1 1 0-6ZM3 17h9m6 0h3m-6-3a3 3 0 1 1 0 6 3 3 0 1 1 0-6Z',
+        close: 'M6 6l12 12M6 18 18 6',
+        down: 'M6 9l6 6 6-6',
+        download: 'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+        upload: 'M12 15V3m-5 5 5-5 5 5M4 16v4h16v-4',
+        shield: 'M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM8.5 12l2.5 2.5 5-5'
+    };
+
+    function icon(name) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', icons[name]);
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', 'currentColor');
+        path.setAttribute('stroke-width', '1.8');
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        svg.append(path);
+        return svg;
+    }
+
+    function button(text, action, className = 'action') {
+        const btn = node('button', className, text);
+        btn.type = 'button';
+        btn.addEventListener('click', action);
+        return btn;
+    }
+
+    function iconButton(name, title, action) {
+        const btn = button('', action, 'icon-btn');
+        btn.title = title;
+        btn.setAttribute('aria-label', title);
+        btn.append(icon(name));
+        return btn;
+    }
+
+    function section(parent) {
+        const el = node('div', 'section');
+        parent.append(el);
+        return el;
+    }
+
+    function toggleRow(parent, title, description, onChange) {
+        const label = node('label', 'row');
+        const text = node('span', '', title);
+        if (description) text.append(node('small', '', description));
+        const input = node('input');
+        input.type = 'checkbox';
+        input.setAttribute('role', 'switch');
+        input.addEventListener('change', () => onChange(input.checked));
+        label.append(text, input);
+        parent.append(label);
+        return input;
+    }
+
+    function selectRow(parent, title, options, onChange) {
+        const label = node('label', 'row');
+        const select = node('select');
+        for (const [value, text] of options) select.add(new Option(text, value));
+        select.addEventListener('change', () => onChange(select.value));
+        label.append(typeof title === 'string' ? node('span', '', title) : title, select);
+        parent.append(label);
+        return select;
+    }
+
+    function disclosure(parent, title, count) {
+        const drawer = node('div', 'drawer');
+        const content = node('div');
+        const btn = button(title, () => {
+            const open = drawer.classList.toggle('open');
+            drawer.inert = !open;
+            btn.setAttribute('aria-expanded', String(open));
+        }, 'fold');
+        btn.setAttribute('aria-expanded', 'false');
+        if (count) btn.append(count);
+        btn.append(icon('down'));
+        drawer.inert = true;
+        drawer.append(content);
+        parent.append(btn, drawer);
+        return content;
+    }
+
+    function buildFontPicker(parent, choose) {
+        const row = node('div', 'row', 'Гарнитура');
+        const trigger = uiRefs.family = button('', () => menu.hidden ? open() : close(), 'action font-trigger');
+        const label = uiRefs.familyLabel = node('span', 'domain');
+        trigger.append(label, icon('down'));
+        trigger.setAttribute('role', 'combobox');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-controls', 'bt-fonts');
+        row.append(trigger);
+        parent.append(row);
+        const menu = node('div', 'font-menu');
+        menu.id = 'bt-fonts';
+        menu.hidden = true;
+        menu.setAttribute('role', 'listbox');
+        menu.setAttribute('aria-label', 'Шрифты');
+        panelEl.append(menu);
+        const values = ['', ...FONT_CHOICES];
+        let cursor = 0;
+        function highlight(index, scroll = true) {
+            menu.children[cursor].classList.remove('highlight');
+            cursor = Math.max(0, Math.min(index, values.length - 1));
+            const item = menu.children[cursor];
+            item.classList.add('highlight');
+            trigger.setAttribute('aria-activedescendant', item.id);
+            if (scroll) {
+                if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop - 5;
+                if (item.offsetTop + item.offsetHeight > menu.scrollTop + menu.clientHeight) {
+                    menu.scrollTop = item.offsetTop + item.offsetHeight - menu.clientHeight + 5;
+                }
+            }
+        }
+        function outside(event) {
+            const path = event.composedPath();
+            if (!path.includes(menu) && !path.includes(trigger)) close();
+        }
+        function close() {
+            menu.hidden = true;
+            trigger.setAttribute('aria-expanded', 'false');
+            trigger.removeAttribute('aria-activedescendant');
+            window.removeEventListener('pointerdown', outside, true);
+            window.removeEventListener('focusin', outside, true);
+            window.removeEventListener('resize', close);
+        }
+        uiRefs.closeFonts = close;
+        function open() {
+            trigger.focus({ preventScroll: true });
+            trigger.setAttribute('aria-expanded', 'true');
+            const bounds = trigger.getBoundingClientRect();
+            const panel = panelEl.getBoundingClientRect();
+            const below = panel.bottom - bounds.bottom - 16;
+            const above = bounds.top - panel.top - 16;
+            menu.hidden = false;
+            menu.classList.toggle('above', above > below);
+            menu.style.right = Math.round(panel.right - bounds.right) + 'px';
+            menu.style.maxHeight = Math.min(310, Math.max(above, below)) + 'px';
+            menu.style.top = above > below ? 'auto' : Math.round(bounds.bottom - panel.top + 6) + 'px';
+            menu.style.bottom = above > below ? Math.round(panel.bottom - bounds.top + 6) + 'px' : 'auto';
+            const selected = FONT_CHOICES.includes(fontFamily) ? fontFamily : '';
+            values.forEach((value, i) => menu.children[i].setAttribute('aria-selected', String(value === selected)));
+            menu.scrollTop = 0;
+            highlight(values.indexOf(selected));
+            window.addEventListener('pointerdown', outside, true);
+            window.addEventListener('focusin', outside, true);
+            window.addEventListener('resize', close);
+        }
+        function commit(index) {
+            close();
+            choose(values[index]);
+        }
+        values.forEach((value, index) => {
+            const item = node('div');
+            item.id = 'bt-font-' + index;
+            item.setAttribute('role', 'option');
+            const letters = node('span', 'letters', 'Аа');
+            letters.setAttribute('aria-hidden', 'true');
+            if (value) letters.style.fontFamily = fontStack(value);
+            item.append(letters, value === 'system-ui' ? 'Системный' : value || 'Свой шрифт…', icon('check'));
+            item.addEventListener('pointermove', e => {
+                if (index !== cursor && (e.movementX || e.movementY)) highlight(index, false);
+            });
+            item.addEventListener('mousedown', e => e.preventDefault());
+            item.addEventListener('click', () => commit(index));
+            menu.append(item);
+        });
+        trigger.addEventListener('keydown', e => {
+            if (e.key === 'Tab') return close();
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' '].includes(e.key)) return;
+            e.preventDefault();
+            if (menu.hidden) return open();
+            if (e.key === 'Enter' || e.key === ' ') return commit(cursor);
+            if (e.key === 'Home') return highlight(0);
+            if (e.key === 'End') return highlight(values.length - 1);
+            highlight(cursor + (e.key === 'ArrowDown' ? 1 : -1));
+        });
+    }
+
+    function buildFontTab(page) {
+        const main = section(page);
+        uiRefs.font = toggleRow(main, '', '', checked => setGlobalFontEnabled(checked, false));
+        const identity = main.querySelector('span');
+        identity.className = 'identity';
+        uiRefs.sample = node('span', 'sample', 'Аа');
+        uiRefs.sample.setAttribute('aria-hidden', 'true');
+        uiRefs.preview = node('small', 'preview');
+        const name = node('span');
+        name.append(node('strong', '', 'Шрифт для сайтов'), uiRefs.preview);
+        identity.append(uiRefs.sample, name);
+        uiRefs.font.setAttribute('aria-label', 'Заменять шрифт на сайтах');
+
+        function chooseFamily(family) {
+            if (!canRenderFamily(family)) {
+                uiRefs.fontError.textContent = `Браузер не видит «${family}». Проверьте название и установку шрифта. Выбор не изменён.`;
+                return false;
+            }
+            fontFamily = family;
+            gmSet(FONT_FAMILY_KEY, family);
+            applyGlobalFont();
+            syncFontUI();
+            return true;
+        }
+        buildFontPicker(main, value => {
+            if (value) return chooseFamily(value);
+            uiRefs.fontForm.hidden = false;
+            uiRefs.localName.focus();
+            uiRefs.localName.select();
+        });
+        const fontForm = uiRefs.fontForm = node('form', 'font-form');
+        const localName = uiRefs.localName = node('input');
+        localName.type = 'text';
+        localName.maxLength = 80;
+        localName.required = true;
+        localName.spellcheck = false;
+        localName.autocomplete = 'off';
+        localName.placeholder = 'Например, Courier New';
+        localName.setAttribute('aria-label', 'Название установленного шрифта');
+        localName.addEventListener('input', () => {
+            localName.setCustomValidity('');
+            uiRefs.fontError.textContent = '';
+        });
+        const fields = node('div', 'actions');
+        fields.append(localName, node('button', 'action', 'Применить'));
+        fontForm.append(fields, node('small', '', 'Введите название семейства из настроек шрифтов системы.'));
+        fontForm.addEventListener('submit', e => {
+            e.preventDefault();
+            const family = normalizeFontName(localName.value);
+            if (!family) {
+                localName.setCustomValidity('Укажите одно название шрифта без кавычек и запятых.');
+                localName.reportValidity();
+                return;
+            }
+            if (chooseFamily(family)) uiRefs.family.focus({ preventScroll: true });
+        });
+        uiRefs.fontError = node('div', 'font-error');
+        uiRefs.fontError.setAttribute('role', 'status');
+        main.append(fontForm, uiRefs.fontError);
+
+        const scope = uiRefs.scope = node('div', 'scope');
+        scope.setAttribute('role', 'radiogroup');
+        scope.setAttribute('aria-label', 'Режим по умолчанию');
+        for (const [value, title] of [['soft', 'Для чтения'], ['strong', 'Расширенный']]) {
+            const label = node('label', '', title);
+            const input = node('input');
+            input.type = 'radio';
+            input.name = 'font-scope';
+            input.value = value;
+            input.addEventListener('change', () => {
+                fontIntensity = value;
+                gmSet(FONT_INTENSITY_KEY, value);
+                applyGlobalFont();
+                syncFontUI();
+            });
+            label.append(input);
+            scope.append(label);
+        }
+        uiRefs.scopeNote = node('div', 'note');
+        main.append(scope, uiRefs.scopeNote);
+
+        const sites = section(page);
+        const site = node('span');
+        const domain = node('span', 'domain', host || 'Этот сайт');
+        domain.title = host;
+        uiRefs.inherited = node('small');
+        site.append(domain, uiRefs.inherited);
+        uiRefs.site = selectRow(sites, site, [
+            ['default', 'Как везде'], ['soft', 'Для чтения'], ['strong', 'Расширенный'], ['excluded', 'Шрифт сайта']
+        ], setSiteMode);
+        uiRefs.count = node('span', 'count');
+        const drawer = disclosure(sites, 'Исключения', uiRefs.count);
+        const form = node('form', 'actions');
+        const input = uiRefs.exclInput = node('input');
+        input.type = 'text';
+        input.placeholder = 'Домен или URL';
+        input.setAttribute('aria-label', 'Домен или URL');
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.required = true;
+        const submit = node('button', 'action', 'Добавить');
+        form.append(input, submit);
+        form.addEventListener('submit', e => {
+            e.preventDefault();
+            const result = addExcludedHost(input.value, false);
+            if (result.ok) input.value = '';
+            else {
+                input.setCustomValidity(result.reason === 'duplicate' ? 'Уже в списке' : 'Укажите домен, например example.org');
+                input.reportValidity();
+                input.setCustomValidity('');
+            }
+        });
+        uiRefs.list = node('div');
+        uiRefs.clear = button('Очистить исключения', () => {
+            if (window.confirm('Удалить все исключения для шрифта?')) clearExcludedHosts();
+        }, 'danger');
+        drawer.append(form, uiRefs.list, uiRefs.clear);
+        const hint = node('div', 'hint');
+        hint.append(icon('shield'), 'Иконки, код и формулы сохраняют свой шрифт');
+        sites.append(hint);
+    }
+
     function syncGlobalToolsUI() {
         if (!uiRefs) return;
-        if (uiRefs.globalCheckboxes) {
-            uiRefs.globalCheckboxes.forEach((cb, key) => { cb.checked = Boolean(globalSettings[key]); });
+        for (const [key, input] of uiRefs.global) input.checked = !input.disabled && globalSettings[key];
+        uiRefs.step.value = String(speedStep);
+        uiRefs.hotkey.value = panelHotkey;
+        uiRefs.key.textContent = getPanelHotkeyLabel();
+        syncYouTubeUI();
+    }
+
+    function buildBrowserTab(page) {
+        const video = section(page);
+        function globalToggle(parent, key, title, hint) {
+            uiRefs.global.set(key, toggleRow(parent, title, hint, enabled => {
+                globalSettings[key] = enabled;
+                gmSet(GLOBAL_SETTINGS_KEY, globalSettings);
+                syncGlobalFeatures();
+                syncGlobalToolsUI();
+            }));
         }
-        if (uiRefs.globalSpeedSelect) uiRefs.globalSpeedSelect.value = String(speedStep);
-        if (uiRefs.panelHotkeySelect) uiRefs.panelHotkeySelect.value = panelHotkey;
+        globalToggle(video, 'globalVideoSpeed', 'Скорость видео на всех сайтах', 'Shift + колесо или Ctrl + ↑ / ↓ / 0');
+        uiRefs.step = selectRow(video, 'Шаг скорости', [0.05, 0.1, 0.25, 0.5].map(n => [n, String(n).replace('.', ',') + '×']), value => {
+            speedStep = Number(value);
+            gmSet(YT_SPEED_STEP_KEY, speedStep);
+        });
+        const pipHint = /Firefox\//.test(navigator.userAgent) ? 'В Firefox используйте Ctrl + Shift + ]' : 'Недоступно на этой странице';
+        globalToggle(video, 'globalPiPHotkey', 'Картинка в картинке', pipSupported ? 'Alt + P' : pipHint);
+        uiRefs.global.get('globalPiPHotkey').disabled = !pipSupported;
+        const general = section(page);
+        globalToggle(general, 'cleanTrackingUrl', 'Убирать метки из ссылок', 'Удаляет utm, fbclid и другие метки из адресной строки и скопированных URL.');
+        uiRefs.hotkey = selectRow(general, 'Открыть панель', Object.entries(PANEL_HOTKEYS).map(([key, def]) => [key, def.label]), value => {
+            panelHotkey = value;
+            gmSet(PANEL_HOTKEY_KEY, value);
+            syncGlobalToolsUI();
+        });
+        const keys = disclosure(general, 'Сочетания клавиш');
+        for (const [title, key] of [['Шрифт на всех сайтах', 'Alt + Shift + F'], ['Исключить или вернуть сайт', 'Alt + Shift + U'], ['Закрыть панель', 'Esc']]) {
+            const row = node('div', 'row', title);
+            row.append(node('kbd', '', key));
+            keys.append(row);
+        }
+        const backup = section(page);
+        const actions = node('div', 'actions');
+        const save = button('Экспорт JSON', () => exportSettingsToJsonFile());
+        const load = button('Импорт JSON', openSettingsImportPicker);
+        save.prepend(icon('download'));
+        load.prepend(icon('upload'));
+        actions.append(save, load);
+        uiRefs.importFileInput = createImportFileInput();
+        backup.append(actions, uiRefs.importFileInput);
     }
 
     function syncYouTubeUI() {
         if (!uiRefs || !isYouTube) return;
-        if (uiRefs.checkboxes) {
-            uiRefs.checkboxes.forEach((cb, key) => { cb.checked = Boolean(ytSettings[key]); });
-        }
-        if (uiRefs.subList) {
-            uiRefs.subList.classList.toggle('muted', !ytSettings.hideElements);
-        }
-        if (uiRefs.qualitySelect) uiRefs.qualitySelect.value = selectedQuality;
-        if (uiRefs.speedSelect) uiRefs.speedSelect.value = String(speedStep);
+        for (const [key, input] of uiRefs.youtube) input.checked = ytSettings[key];
+        for (const [key] of HIDE_SUBKEYS) uiRefs.youtube.get(key).disabled = !ytSettings.hideElements;
+        uiRefs.speedControls.hidden = globalSettings.globalVideoSpeed;
+        uiRefs.quality.value = selectedQuality;
+        uiRefs.quality.disabled = !ytSettings.autoQuality;
+        uiRefs.speedNote.textContent = globalSettings.globalVideoSpeed
+            ? 'Колесо и клавиши включены для всех сайтов в разделе «Браузер».'
+            : 'Шаг скорости меняется в разделе «Браузер».';
     }
 
-    function attachTooltipBehavior(el, text) {
-        if (!text) return;
-        el.addEventListener('mouseenter', e => {
-            clearTimeout(tooltipTimer);
-            const x = e.clientX;
-            const y = e.clientY;
-            tooltipTimer = setTimeout(() => showTooltip(text, x, y), 380);
+    function buildYouTubeTab(page) {
+        function ytToggle(parent, key, title, hint) {
+            uiRefs.youtube.set(key, toggleRow(parent, title, hint, enabled => {
+                ytSettings[key] = enabled;
+                gmSet(YT_SETTINGS_KEY, ytSettings);
+                syncYouTubeFeatures();
+                syncYouTubeUI();
+            }));
+        }
+        const player = section(page);
+        ytToggle(player, 'autoQuality', 'Выбирать качество автоматически');
+        uiRefs.quality = selectRow(player, 'Качество видео', Object.entries(QUALITY_MAP), value => {
+            selectedQuality = value;
+            gmSet(YT_QUALITY_KEY, value);
+            if (ytSettings.autoQuality) setPreferredQuality();
         });
-        el.addEventListener('mousemove', e => {
-            if (tooltipEl && tooltipEl.classList.contains('visible')) {
-                showTooltip(text, e.clientX, e.clientY);
-            }
-        });
-        el.addEventListener('mouseleave', hideTooltip);
+        ytToggle(player, 'autoTheater', 'Режим кинотеатра при запуске');
+        ytToggle(player, 'videoScreenshot', 'Снимок кадра', 'Alt + Shift + S · PNG и буфер обмена');
+        const speed = section(page);
+        uiRefs.speedControls = node('div');
+        speed.append(uiRefs.speedControls);
+        ytToggle(uiRefs.speedControls, 'wheelSpeed', 'Скорость колесом мыши', 'Shift + колесо над видео');
+        ytToggle(uiRefs.speedControls, 'speedHotkeys', 'Скорость с клавиатуры', 'Ctrl + ↑ / ↓ / 0');
+        ytToggle(speed, 'rememberChannelSpeed', 'Запоминать скорость по каналам');
+        uiRefs.speedNote = node('div', 'note');
+        speed.append(uiRefs.speedNote);
+        const layout = section(page);
+        ytToggle(layout, 'focusMode', 'Режим фокуса', 'Скрывает рекомендации и заставки');
+        ytToggle(layout, 'compactMode', 'Компактные отступы');
+        ytToggle(layout, 'smoothAnim', 'Плавные переходы на странице');
+        ytToggle(layout, 'translateComments', 'Перевод комментариев', 'По запросу через Google Translate');
+        ytToggle(layout, 'hideElements', 'Скрывать элементы страницы');
+        const categories = disclosure(layout, 'Что скрывать');
+        for (const [key, title] of HIDE_SUBKEYS) ytToggle(categories, key, title);
+        const reset = button('Сбросить настройки YouTube', () => {
+            if (!window.confirm('Восстановить исходные настройки YouTube? Сохранённые скорости каналов останутся.')) return;
+            ytSettings = { ...DEFAULT_YT_SETTINGS };
+            selectedQuality = 'hd1080';
+            gmSet(YT_SETTINGS_KEY, ytSettings);
+            gmSet(YT_QUALITY_KEY, selectedQuality);
+            syncYouTubeFeatures();
+            syncYouTubeUI();
+            showOSD('Настройки YouTube сброшены');
+        }, 'danger');
+        section(page).append(reset);
     }
 
     function ensureSettingsPanel() {
-        if (panelEl) return panelEl;
         const root = ensureShadowHost();
-        if (!root) return null;
-
-        uiRefs = { checkboxes: new Map(), globalCheckboxes: new Map() };
-
-        panelEl = document.createElement('div');
-        panelEl.className = 'bt-panel';
+        if (!root || panelEl) return panelEl;
+        uiRefs = { global: new Map(), youtube: new Map() };
+        panelEl = node('div', 'bt-panel');
+        panelEl.lang = 'ru';
         panelEl.setAttribute('role', 'dialog');
         panelEl.setAttribute('aria-label', 'Настройки Browser Tweaks');
-
-        const savedPos = gmGet(PANEL_POS_KEY, null);
-        if (savedPos && Number.isFinite(Number(savedPos.left)) && Number.isFinite(Number(savedPos.top))) {
-            panelEl.style.left = Math.round(Number(savedPos.left)) + 'px';
-            panelEl.style.top = Math.round(Number(savedPos.top)) + 'px';
-        } else {
-            panelEl.style.left = Math.max(16, window.innerWidth - 356) + 'px';
-            panelEl.style.top = '72px';
-        }
-
-        const header = document.createElement('div');
-        header.className = 'bt-header';
-        const title = document.createElement('span');
-        title.className = 'bt-title';
-        title.textContent = isYouTube ? 'Browser Tweaks · YouTube' : 'Browser Tweaks';
-        const grip = document.createElement('span');
-        grip.className = 'bt-grip';
-        grip.textContent = '⋮⋮';
-        header.append(title, grip);
-        panelEl.appendChild(header);
-
-        const body = document.createElement('div');
-        body.className = 'bt-body';
-
-        if (isYouTube) {
-            const createCheckRow = (key, labelText, tooltipText) => {
-                const label = document.createElement('label');
-                label.className = 'bt-row-check';
-                const cb = document.createElement('input');
-                cb.type = 'checkbox';
-                cb.checked = Boolean(ytSettings[key]);
-                const text = document.createElement('span');
-                text.textContent = labelText;
-                label.append(cb, text);
-
-                cb.addEventListener('change', () => {
-                    ytSettings[key] = cb.checked;
-                    gmSet(YT_SETTINGS_KEY, ytSettings);
-                    syncYouTubeFeatures();
-                    syncYouTubeUI();
+        panelEl.inert = true;
+        const header = node('header');
+        uiRefs.key = node('kbd');
+        header.append(icon('sliders'), node('strong', '', 'Browser Tweaks'), uiRefs.key, iconButton('close', 'Закрыть (Esc)', closePanel));
+        const tabs = node('div');
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Разделы настроек');
+        const body = node('div', 'body');
+        const pages = [['Шрифт', buildFontTab], ['Браузер', buildBrowserTab]];
+        if (isYouTube) pages.push(['YouTube', buildYouTubeTab]);
+        tabs.style.setProperty('--count', pages.length);
+        let selected = -1;
+        let resize;
+        function activate(index) {
+            if (selected === index) return;
+            const from = body.offsetHeight;
+            resize?.cancel();
+            tabs.style.setProperty('--offset', index * 100 + '%');
+            body.style.setProperty('--direction', index > selected ? '10px' : '-10px');
+            pages.forEach((_, i) => {
+                const tab = tabs.children[i];
+                tab.setAttribute('aria-selected', String(index === i));
+                tab.tabIndex = index === i ? 0 : -1;
+                const page = body.children[i];
+                page.hidden = i !== index;
+                page.classList.toggle('enter', selected !== -1 && index === i);
+            });
+            body.scrollTop = 0;
+            selected = index;
+            const to = body.offsetHeight;
+            if (from && from !== to && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                resize = body.animate([{ height: from + 'px' }, { height: to + 'px' }], {
+                    duration: 240, easing: 'cubic-bezier(.18,.82,.22,1)'
                 });
-
-                attachTooltipBehavior(label, tooltipText);
-                uiRefs.checkboxes.set(key, cb);
-                return label;
-            };
-
-            body.appendChild(createCheckRow('smoothAnim', 'Плавные анимации страницы', TOOLTIPS.smoothAnim));
-
-            // Строка «Скрыть лишние элементы» + раскрывающееся подменю категорий
-            const hideRowWrap = document.createElement('div');
-            hideRowWrap.className = 'bt-row-with-expand';
-            const hideMainRow = createCheckRow('hideElements', 'Скрыть лишние элементы', TOOLTIPS.hideElements);
-            const expandBtn = document.createElement('button');
-            expandBtn.type = 'button';
-            expandBtn.className = 'bt-expand-btn';
-            expandBtn.setAttribute('aria-expanded', 'false');
-            expandBtn.title = 'Настроить категории скрываемых элементов';
-            expandBtn.textContent = '▾';
-            hideRowWrap.append(hideMainRow, expandBtn);
-            body.appendChild(hideRowWrap);
-
-            const subList = document.createElement('div');
-            subList.className = 'bt-sublist' + (ytSettings.hideElements ? '' : ' muted');
-            uiRefs.subList = subList;
-
-            HIDE_SUBKEYS.forEach(([subKey, subLabel]) => {
-                subList.appendChild(createCheckRow(subKey, subLabel));
-            });
-            body.appendChild(subList);
-
-            expandBtn.addEventListener('click', () => {
-                const isOpen = subList.classList.toggle('open');
-                expandBtn.setAttribute('aria-expanded', String(isOpen));
-                clampPanelPosition();
-            });
-
-            body.appendChild(createCheckRow('wheelSpeed', 'Скорость колесом мыши (Shift)', TOOLTIPS.wheelSpeed));
-            body.appendChild(createCheckRow('speedHotkeys', 'Горячие клавиши скорости', TOOLTIPS.speedHotkeys));
-            body.appendChild(createCheckRow('rememberChannelSpeed', 'Память скорости по каналам', TOOLTIPS.rememberChannelSpeed));
-            body.appendChild(createCheckRow('autoQuality', 'Авто-качество видео', TOOLTIPS.autoQuality));
-            body.appendChild(createCheckRow('autoTheater', 'Авто-широкий плеер (Theater)', TOOLTIPS.autoTheater));
-            body.appendChild(createCheckRow('focusMode', 'Режим фокуса (без рекомендаций)', TOOLTIPS.focusMode));
-            body.appendChild(createCheckRow('videoScreenshot', 'Скриншот кадра видео (Alt+Shift+S)', TOOLTIPS.videoScreenshot));
-            body.appendChild(createCheckRow('translateComments', 'Перевод комментариев', TOOLTIPS.translateComments));
-            body.appendChild(createCheckRow('compactMode', 'Компактный режим', TOOLTIPS.compactMode));
-
-            // Выбор качества
-            const qualityRow = document.createElement('div');
-            qualityRow.className = 'bt-select-row';
-            const qualityLabel = document.createElement('span');
-            qualityLabel.className = 'bt-select-label';
-            qualityLabel.textContent = 'Качество:';
-            const qualitySelect = document.createElement('select');
-            qualitySelect.className = 'bt-select';
-            Object.entries(QUALITY_MAP).forEach(([val, text]) => {
-                const opt = document.createElement('option');
-                opt.value = val;
-                opt.textContent = text;
-                opt.selected = val === selectedQuality;
-                qualitySelect.appendChild(opt);
-            });
-            qualitySelect.addEventListener('change', () => {
-                selectedQuality = qualitySelect.value;
-                gmSet(YT_QUALITY_KEY, selectedQuality);
-                if (ytSettings.autoQuality) setPreferredQuality();
-            });
-            uiRefs.qualitySelect = qualitySelect;
-            qualityRow.append(qualityLabel, qualitySelect);
-            body.appendChild(qualityRow);
-
-            // Выбор шага скорости
-            const speedRow = document.createElement('div');
-            speedRow.className = 'bt-select-row';
-            const speedLabel = document.createElement('span');
-            speedLabel.className = 'bt-select-label';
-            speedLabel.textContent = 'Шаг скорости:';
-            const speedSelect = document.createElement('select');
-            speedSelect.className = 'bt-select';
-            [
-                [0.05, '0,05×'],
-                [0.1, '0,1×'],
-                [0.25, '0,25×'],
-                [0.5, '0,5×']
-            ].forEach(([val, text]) => {
-                const opt = document.createElement('option');
-                opt.value = String(val);
-                opt.textContent = text;
-                opt.selected = val === speedStep;
-                speedSelect.appendChild(opt);
-            });
-            speedSelect.addEventListener('change', () => {
-                speedStep = Number(speedSelect.value);
-                gmSet(YT_SPEED_STEP_KEY, speedStep);
-            });
-            uiRefs.speedSelect = speedSelect;
-            speedRow.append(speedLabel, speedSelect);
-            body.appendChild(speedRow);
-        }
-
-        // Карточка глобального шрифта Ubuntu Light (общая для всех сайтов)
-        const fontCard = document.createElement('div');
-        fontCard.className = 'bt-card';
-
-        const fontTitle = document.createElement('div');
-        fontTitle.className = 'bt-card-title';
-        fontTitle.textContent = 'Глобальный шрифт Ubuntu Light';
-        fontCard.appendChild(fontTitle);
-
-        const fontToggleRow = document.createElement('label');
-        fontToggleRow.className = 'bt-row-check';
-        fontToggleRow.style.padding = '4px 6px';
-        const fontEnabledCb = document.createElement('input');
-        fontEnabledCb.type = 'checkbox';
-        fontEnabledCb.checked = fontEnabled;
-        const fontEnabledLabel = document.createElement('span');
-        fontEnabledLabel.textContent = 'Включить кастомный шрифт';
-        fontToggleRow.append(fontEnabledCb, fontEnabledLabel);
-        fontEnabledCb.addEventListener('change', () => {
-            setGlobalFontEnabled(fontEnabledCb.checked, true);
-        });
-        uiRefs.fontEnabledCb = fontEnabledCb;
-        fontCard.appendChild(fontToggleRow);
-
-        const fontControlsWrap = document.createElement('div');
-        fontControlsWrap.className = 'bt-font-controls';
-        uiRefs.fontControlsWrap = fontControlsWrap;
-
-        const intensityRow = document.createElement('div');
-        intensityRow.className = 'bt-select-row';
-        intensityRow.style.padding = '0';
-        const intensityLabel = document.createElement('span');
-        intensityLabel.className = 'bt-select-label';
-        intensityLabel.textContent = 'Интенсивность:';
-        const intensitySelect = document.createElement('select');
-        intensitySelect.className = 'bt-select';
-        [
-            ['soft', 'Мягкая'],
-            ['strong', 'Выраженная']
-        ].forEach(([val, text]) => {
-            const opt = document.createElement('option');
-            opt.value = val;
-            opt.textContent = text;
-            opt.selected = fontIntensity === val;
-            intensitySelect.appendChild(opt);
-        });
-        intensitySelect.addEventListener('change', () => {
-            fontIntensity = intensitySelect.value;
-            gmSet(FONT_INTENSITY_KEY, fontIntensity);
-            applyGlobalFont();
-            syncFontUI();
-        });
-        uiRefs.intensitySelect = intensitySelect;
-        intensityRow.append(intensityLabel, intensitySelect);
-        fontControlsWrap.appendChild(intensityRow);
-
-        const siteModeRow = document.createElement('div');
-        siteModeRow.className = 'bt-select-row';
-        siteModeRow.style.padding = '0';
-        const siteModeLabel = document.createElement('span');
-        siteModeLabel.className = 'bt-select-label';
-        siteModeLabel.textContent = 'На этом сайте:';
-        const siteModeSelect = document.createElement('select');
-        siteModeSelect.className = 'bt-select';
-        [
-            ['default', 'Как глобально'],
-            ['soft', 'Мягкая (только здесь)'],
-            ['strong', 'Выраженная (только здесь)'],
-            ['excluded', 'Исключён (системный)']
-        ].forEach(([val, text]) => {
-            const opt = document.createElement('option');
-            opt.value = val;
-            opt.textContent = text;
-            siteModeSelect.appendChild(opt);
-        });
-        siteModeSelect.addEventListener('change', () => {
-            setCurrentSiteFontMode(siteModeSelect.value, true);
-        });
-        uiRefs.siteModeSelect = siteModeSelect;
-        siteModeRow.append(siteModeLabel, siteModeSelect);
-        fontControlsWrap.appendChild(siteModeRow);
-
-        const excludeBtn = document.createElement('button');
-        excludeBtn.type = 'button';
-        excludeBtn.className = 'bt-btn';
-        excludeBtn.addEventListener('click', () => toggleFontExclusion(true));
-        uiRefs.excludeBtn = excludeBtn;
-        fontControlsWrap.appendChild(excludeBtn);
-        fontCard.appendChild(fontControlsWrap);
-
-        // Управление списком исключённых сайтов
-        const exclToggleBtn = document.createElement('button');
-        exclToggleBtn.type = 'button';
-        exclToggleBtn.className = 'bt-excl-toggle';
-        exclToggleBtn.setAttribute('aria-expanded', 'false');
-        const exclToggleText = document.createElement('span');
-        exclToggleText.textContent = 'Исключённые сайты (0)';
-        const exclChevron = document.createElement('span');
-        exclChevron.className = 'bt-excl-chevron';
-        exclChevron.textContent = '▾';
-        exclToggleBtn.append(exclToggleText, exclChevron);
-        uiRefs.exclToggleText = exclToggleText;
-        fontCard.appendChild(exclToggleBtn);
-
-        const exclPanel = document.createElement('div');
-        exclPanel.className = 'bt-excl-panel';
-        uiRefs.exclPanel = exclPanel;
-
-        const exclForm = document.createElement('div');
-        exclForm.className = 'bt-excl-form';
-        const exclInput = document.createElement('input');
-        exclInput.type = 'text';
-        exclInput.className = 'bt-input';
-        exclInput.placeholder = 'example.com или URL';
-        exclInput.spellcheck = false;
-        exclInput.autocomplete = 'off';
-        const exclAddBtn = document.createElement('button');
-        exclAddBtn.type = 'button';
-        exclAddBtn.className = 'bt-btn bt-btn-sm';
-        exclAddBtn.textContent = 'Добавить';
-
-        const submitExclInput = () => {
-            const res = addExcludedHost(exclInput.value, true);
-            if (res.ok) exclInput.value = '';
-        };
-        exclAddBtn.addEventListener('click', submitExclInput);
-        exclInput.addEventListener('keydown', e => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                submitExclInput();
-                return;
             }
-            const matcher = (PANEL_HOTKEYS[panelHotkey] || PANEL_HOTKEYS.F2).match;
-            if (e.key === 'Escape' || matcher(e)) return;
-            e.stopPropagation();
-        });
-        exclInput.addEventListener('keypress', e => e.stopPropagation());
-        exclInput.addEventListener('keyup', e => e.stopPropagation());
-
-        exclForm.append(exclInput, exclAddBtn);
-        exclPanel.appendChild(exclForm);
-        uiRefs.exclInput = exclInput;
-
-        const exclList = document.createElement('div');
-        exclList.className = 'bt-excl-list';
-        uiRefs.exclList = exclList;
-        exclPanel.appendChild(exclList);
-
-        const exclClearBtn = document.createElement('button');
-        exclClearBtn.type = 'button';
-        exclClearBtn.className = 'bt-btn bt-btn-sm bt-btn-danger';
-        exclClearBtn.textContent = 'Очистить весь список';
-        exclClearBtn.addEventListener('click', () => clearExcludedHosts(true));
-        uiRefs.exclClearBtn = exclClearBtn;
-        exclPanel.appendChild(exclClearBtn);
-
-        exclToggleBtn.addEventListener('click', () => {
-            const isOpen = exclPanel.classList.toggle('open');
-            exclToggleBtn.setAttribute('aria-expanded', String(isOpen));
             clampPanelPosition();
-        });
-        fontCard.appendChild(exclPanel);
-
-        const fontNote = document.createElement('div');
-        fontNote.className = 'bt-note';
-        uiRefs.fontNote = fontNote;
-        fontCard.appendChild(fontNote);
-        body.appendChild(fontCard);
-
-        // Карточка универсальных браузерных инструментов (для всех сайтов)
-        const globalCard = document.createElement('div');
-        globalCard.className = 'bt-card';
-
-        const globalTitle = document.createElement('div');
-        globalTitle.className = 'bt-card-title';
-        globalTitle.textContent = 'Универсальные функции браузера';
-        globalCard.appendChild(globalTitle);
-
-        const createGlobalCheckRow = (key, labelText, tooltipText) => {
-            const label = document.createElement('label');
-            label.className = 'bt-row-check';
-            label.style.padding = '4px 6px';
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = Boolean(globalSettings[key]);
-            const text = document.createElement('span');
-            text.textContent = labelText;
-            label.append(cb, text);
-
-            cb.addEventListener('change', () => {
-                globalSettings[key] = cb.checked;
-                gmSet(GLOBAL_SETTINGS_KEY, globalSettings);
-                syncGlobalFeatures();
-                syncGlobalToolsUI();
-            });
-
-            attachTooltipBehavior(label, tooltipText);
-            uiRefs.globalCheckboxes.set(key, cb);
-            return label;
-        };
-
-        globalCard.appendChild(createGlobalCheckRow('globalVideoSpeed', 'Скорость HTML5-видео на всех сайтах', GLOBAL_TOOLTIPS.globalVideoSpeed));
-        globalCard.appendChild(createGlobalCheckRow('globalPiPHotkey', 'Картинка в картинке (Alt + P)', GLOBAL_TOOLTIPS.globalPiPHotkey));
-        globalCard.appendChild(createGlobalCheckRow('cleanTrackingUrl', 'Очистка трекинга в URL (utm, fbclid…)', GLOBAL_TOOLTIPS.cleanTrackingUrl));
-
-        if (!isYouTube) {
-            const globalSpeedRow = document.createElement('div');
-            globalSpeedRow.className = 'bt-select-row';
-            globalSpeedRow.style.padding = '0';
-            const globalSpeedLabel = document.createElement('span');
-            globalSpeedLabel.className = 'bt-select-label';
-            globalSpeedLabel.textContent = 'Шаг скорости:';
-            const globalSpeedSelect = document.createElement('select');
-            globalSpeedSelect.className = 'bt-select';
-            [
-                [0.05, '0,05×'],
-                [0.1, '0,1×'],
-                [0.25, '0,25×'],
-                [0.5, '0,5×']
-            ].forEach(([val, text]) => {
-                const opt = document.createElement('option');
-                opt.value = String(val);
-                opt.textContent = text;
-                opt.selected = val === speedStep;
-                globalSpeedSelect.appendChild(opt);
-            });
-            globalSpeedSelect.addEventListener('change', () => {
-                speedStep = Number(globalSpeedSelect.value);
-                gmSet(YT_SPEED_STEP_KEY, speedStep);
-            });
-            uiRefs.globalSpeedSelect = globalSpeedSelect;
-            globalSpeedRow.append(globalSpeedLabel, globalSpeedSelect);
-            globalCard.appendChild(globalSpeedRow);
         }
-
-        const hotkeyRow = document.createElement('div');
-        hotkeyRow.className = 'bt-select-row';
-        hotkeyRow.style.padding = '0';
-        const hotkeyLabel = document.createElement('span');
-        hotkeyLabel.className = 'bt-select-label';
-        hotkeyLabel.textContent = 'Клавиша панели:';
-        const panelHotkeySelect = document.createElement('select');
-        panelHotkeySelect.className = 'bt-select';
-        Object.entries(PANEL_HOTKEYS).forEach(([key, def]) => {
-            const opt = document.createElement('option');
-            opt.value = key;
-            opt.textContent = def.label;
-            opt.selected = key === panelHotkey;
-            panelHotkeySelect.appendChild(opt);
+        pages.forEach(([title, build], i) => {
+            const tab = button(title, () => activate(i), '');
+            tab.id = 'tab-' + i;
+            tab.setAttribute('role', 'tab');
+            const page = node('div');
+            page.id = 'page-' + i;
+            page.setAttribute('role', 'tabpanel');
+            page.setAttribute('aria-labelledby', tab.id);
+            tab.setAttribute('aria-controls', page.id);
+            tabs.append(tab);
+            body.append(page);
+            build(page);
         });
-        panelHotkeySelect.addEventListener('change', () => {
-            if (PANEL_HOTKEYS[panelHotkeySelect.value]) {
-                panelHotkey = panelHotkeySelect.value;
-                gmSet(PANEL_HOTKEY_KEY, panelHotkey);
-                showOSD('Клавиша панели: ' + getPanelHotkeyLabel(), 'on');
-            }
+        tabs.addEventListener('keydown', e => {
+            const n = pages.length;
+            const index = { ArrowRight: (selected + 1) % n, ArrowLeft: (selected + n - 1) % n, Home: 0, End: n - 1 }[e.key];
+            if (!Number.isInteger(index)) return;
+            e.preventDefault();
+            activate(index);
+            tabs.children[index].focus();
         });
-        uiRefs.panelHotkeySelect = panelHotkeySelect;
-        hotkeyRow.append(hotkeyLabel, panelHotkeySelect);
-        globalCard.appendChild(hotkeyRow);
-
-        body.appendChild(globalCard);
-
-        // Карточка резервного копирования настроек (JSON)
-        const backupCard = document.createElement('div');
-        backupCard.className = 'bt-card';
-
-        const backupTitle = document.createElement('div');
-        backupTitle.className = 'bt-card-title';
-        backupTitle.textContent = 'Резервная копия настроек';
-        backupCard.appendChild(backupTitle);
-
-        const backupRow = document.createElement('div');
-        backupRow.className = 'bt-backup-row';
-
-        const exportJsonBtn = document.createElement('button');
-        exportJsonBtn.type = 'button';
-        exportJsonBtn.className = 'bt-btn bt-btn-sm';
-        exportJsonBtn.dataset.action = 'export-json';
-        exportJsonBtn.textContent = 'Экспорт JSON';
-        exportJsonBtn.addEventListener('click', () => exportSettingsToJsonFile(true));
-
-        const importFileInput = createImportFileInput();
-
-        const importJsonBtn = document.createElement('button');
-        importJsonBtn.type = 'button';
-        importJsonBtn.className = 'bt-btn bt-btn-sm';
-        importJsonBtn.dataset.action = 'import-json';
-        importJsonBtn.textContent = 'Импорт JSON';
-        importJsonBtn.addEventListener('click', () => importFileInput.click());
-
-        uiRefs.exportJsonBtn = exportJsonBtn;
-        uiRefs.importJsonBtn = importJsonBtn;
-        uiRefs.importFileInput = importFileInput;
-
-        backupRow.append(exportJsonBtn, importJsonBtn);
-        backupCard.append(backupRow, importFileInput);
-
-        const backupNote = document.createElement('div');
-        backupNote.className = 'bt-note';
-        backupNote.textContent = 'Сохраняет и восстанавливает все параметры шрифта, исключения, универсальные твики и настройки YouTube.';
-        backupCard.appendChild(backupNote);
-        body.appendChild(backupCard);
-
-        // Кнопки управления панелью
-        const actions = document.createElement('div');
-        actions.className = 'bt-actions';
-
-        if (isYouTube) {
-            const resetBtn = document.createElement('button');
-            resetBtn.type = 'button';
-            resetBtn.className = 'bt-btn bt-btn-danger';
-            resetBtn.textContent = 'Сбросить';
-            resetBtn.addEventListener('click', () => {
-                ytSettings = Object.assign({}, DEFAULT_YT_SETTINGS);
-                selectedQuality = 'hd1080';
-                speedStep = 0.25;
-                gmSet(YT_SETTINGS_KEY, ytSettings);
-                gmSet(YT_QUALITY_KEY, selectedQuality);
-                gmSet(YT_SPEED_STEP_KEY, speedStep);
-                syncYouTubeFeatures();
-                syncYouTubeUI();
-                resetBtn.textContent = 'Сброшено ✓';
-                setTimeout(() => { resetBtn.textContent = 'Сбросить'; }, 1200);
-            });
-            actions.appendChild(resetBtn);
-        }
-
-        const closeBtn = document.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'bt-btn';
-        closeBtn.textContent = 'Закрыть (Esc)';
-        closeBtn.addEventListener('click', () => closePanel());
-        actions.appendChild(closeBtn);
-
-        body.appendChild(actions);
-        panelEl.appendChild(body);
-        root.appendChild(panelEl);
-
-        syncFontUI();
-        syncGlobalToolsUI();
-        syncYouTubeUI();
+        panelEl.addEventListener('keydown', e => e.stopPropagation());
+        const menuStep = wheelSteps();
+        panelEl.addEventListener('wheel', e => {
+            if (!e.deltaY || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+            e.stopPropagation();
+            const menu = e.target.closest('.font-menu');
+            if (!menu) return;
+            e.preventDefault();
+            menu.scrollTop += menuStep(menu, e.deltaY) * menu.firstElementChild.offsetHeight * 2;
+        }, { passive: false });
+        body.addEventListener('scroll', uiRefs.closeFonts);
+        panelEl.append(header, tabs, body);
+        root.append(panelEl);
+        activate(isYouTube ? 2 : 0);
+        applyPanelSavedPosition(gmGet(PANEL_POS_KEY, null));
         makeDraggable(panelEl, header);
+        new ResizeObserver(clampPanelPosition).observe(panelEl);
         return panelEl;
     }
 
     function togglePanel() {
         const panel = ensureSettingsPanel();
         if (!panel) return;
-        const willOpen = !panel.classList.contains('open');
-        if (willOpen) {
-            syncFontUI();
-            syncGlobalToolsUI();
-            syncYouTubeUI();
-            panel.classList.add('open');
-            clampPanelPosition();
-        } else {
-            closePanel();
-        }
+        if (panel.classList.contains('open')) return closePanel();
+        uiRefs.previousFocus = document.activeElement;
+        syncFontUI();
+        syncGlobalToolsUI();
+        panel.inert = false;
+        panel.classList.add('open');
+        clampPanelPosition();
+        panel.querySelector('[role=tab][aria-selected=true]').focus({ preventScroll: true });
     }
 
     function closePanel() {
-        if (shadow && shadow.activeElement && typeof shadow.activeElement.blur === 'function') {
-            shadow.activeElement.blur();
-        }
-        if (panelEl) panelEl.classList.remove('open');
-        hideTooltip();
+        const restore = document.activeElement === uiHost;
+        uiRefs.closeFonts();
+        panelEl.inert = true;
+        panelEl.classList.remove('open');
+        if (restore && uiRefs.previousFocus?.isConnected) uiRefs.previousFocus.focus({ preventScroll: true });
+        uiRefs.previousFocus = null;
     }
-
     // ==========================================
     // 6. ГЛОБАЛЬНЫЕ ХОТКЕИ, МЕНЮ И СИНХРОНИЗАЦИЯ
     // ==========================================
@@ -3149,18 +2795,20 @@
         }
         if (e.altKey && e.shiftKey && e.code === 'KeyU' && !e.repeat && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
-            toggleFontExclusion(true);
+            toggleFontExclusion();
             return;
         }
         const hotkeyMatcher = (PANEL_HOTKEYS[panelHotkey] || PANEL_HOTKEYS.F2).match;
         if (!e.repeat && hotkeyMatcher(e)) {
             e.preventDefault();
+            e.stopPropagation();
             togglePanel();
             return;
         }
         if (e.key === 'Escape' && panelEl && panelEl.classList.contains('open')) {
             e.preventDefault();
             e.stopPropagation();
+            if (uiRefs.family.getAttribute('aria-expanded') === 'true') return uiRefs.closeFonts();
             closePanel();
         }
     }, true);
@@ -3173,7 +2821,7 @@
         try {
             GM_registerMenuCommand('Открыть / закрыть панель настроек', () => togglePanel());
             GM_registerMenuCommand('Вкл / выкл кастомный шрифт полностью (Alt+Shift+F)', () => toggleGlobalFontEnabled(true));
-            GM_registerMenuCommand('Исключить / вернуть текущий сайт (Alt+Shift+U)', () => toggleFontExclusion(true));
+            GM_registerMenuCommand('Исключить / вернуть текущий сайт (Alt+Shift+U)', toggleFontExclusion);
             GM_registerMenuCommand('Экспорт настроек в JSON', () => exportSettingsToJsonFile(true));
             GM_registerMenuCommand('Импорт настроек из JSON', () => openSettingsImportPicker());
         } catch (_) {}
@@ -3186,10 +2834,15 @@
                 fontEnabled = Boolean(newV);
                 applyGlobalFont();
                 syncFontUI();
-                if (isYouTube && ytSettings.translateComments) applyTranslateUIStyle();
             });
             GM_addValueChangeListener(FONT_EXCLUDED_KEY, (_k, _oldV, _newV, remote) => {
                 if (!remote) return;
+                applyGlobalFont();
+                syncFontUI();
+            });
+            GM_addValueChangeListener(FONT_FAMILY_KEY, (_k, _oldV, newV, remote) => {
+                if (!remote) return;
+                fontFamily = normalizeFontName(newV) || DEFAULT_FONT;
                 applyGlobalFont();
                 syncFontUI();
             });
@@ -3211,7 +2864,7 @@
                 syncGlobalToolsUI();
             });
             GM_addValueChangeListener(PANEL_HOTKEY_KEY, (_k, _oldV, newV, remote) => {
-                if (!remote || typeof newV !== 'string' || !PANEL_HOTKEYS[newV]) return;
+                if (!remote || typeof newV !== 'string' || !Object.hasOwn(PANEL_HOTKEYS, newV)) return;
                 panelHotkey = newV;
                 syncGlobalToolsUI();
             });
@@ -3224,7 +2877,6 @@
                 if (!remote || ![0.05, 0.1, 0.25, 0.5].includes(num)) return;
                 speedStep = num;
                 syncGlobalToolsUI();
-                syncYouTubeUI();
             });
             if (isYouTube) {
                 GM_addValueChangeListener(YT_SETTINGS_KEY, (_k, _oldV, newV, remote) => {
@@ -3234,7 +2886,7 @@
                     syncYouTubeUI();
                 });
                 GM_addValueChangeListener(YT_QUALITY_KEY, (_k, _oldV, newV, remote) => {
-                    if (!remote || !QUALITY_MAP[newV]) return;
+                    if (!remote || !Object.hasOwn(QUALITY_MAP, newV)) return;
                     selectedQuality = newV;
                     syncYouTubeUI();
                     if (ytSettings.autoQuality) setPreferredQuality();

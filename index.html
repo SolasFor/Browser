@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="CSS-моды для Firefox, автоустановщик профиля, единый скрипт Browser Tweaks v1.3.0 и интерактивный генератор пресетов.">
+<meta name="description" content="CSS-моды для Firefox, автоустановщик профиля, единый скрипт Browser Tweaks v1.4.1 и интерактивный генератор пресетов.">
 <title>Browser Customization — SolasFor</title>
 <style>
 :root {
@@ -207,7 +207,7 @@ a { color: var(--accent); }
 <main>
   <div class="eyebrow">SolasFor / Browser</div>
   <h1>Browser<br>Customization</h1>
-  <p class="intro">CSS-модификации Firefox с автоустановщиком профиля и единый пользовательский скрипт <strong>Browser Tweaks v1.3.0</strong>: глобальный шрифт Ubuntu Light, универсальные инструменты видео и URL, а также модули для YouTube.</p>
+  <p class="intro">CSS-модификации Firefox с автоустановщиком профиля и единый пользовательский скрипт <strong>Browser Tweaks v1.4.1</strong>: выбор шрифта для чтения, универсальные инструменты видео и URL, а также модули для YouTube.</p>
 
   <section>
     <h2>С чего начать</h2>
@@ -219,7 +219,7 @@ a { color: var(--accent); }
       </article>
       <article class="card">
         <h3>2. Установить Browser Tweaks</h3>
-        <p>Поставь расширение Violentmonkey и подключи единый скрипт Browser Tweaks v1.3.0 с автообновлением из репозитория.</p>
+        <p>Поставь расширение Violentmonkey и подключи единый скрипт Browser Tweaks v1.4.1 с автообновлением из репозитория.</p>
         <a class="button" href="userscripts/browser-tweaks-unified.user.js">Установить скрипт</a>
         <a class="button secondary" href="https://violentmonkey.github.io/">Violentmonkey</a>
       </article>
@@ -236,8 +236,8 @@ a { color: var(--accent); }
         <a class="button secondary" href="https://github.com/datguypiko/Firefox-Mod-Blur">Исходный проект</a>
       </article>
       <article class="card">
-        <h3>Browser Tweaks v1.3.0</h3>
-        <p><strong>Шрифт Ubuntu Light:</strong> глобальное вкл/выкл, индивидуальная интенсивность для отдельных сайтов, защита формул KaTeX/MathJax и терминалов xterm, менеджер исключений.</p>
+        <h3>Browser Tweaks v1.4.1</h3>
+        <p><strong>Шрифты сайтов:</strong> Ubuntu Light или любой установленный шрифт, два режима охвата текста, исключения для сайтов, защита иконок, формул KaTeX/MathJax и терминалов xterm.</p>
         <p><strong>Для всех сайтов:</strong> скорость любого HTML5-видео (<code>Shift + колесо</code>, <code>Ctrl + ↑/↓/0</code>), Картинка в картинке (<code>Alt + P</code>), очистка трекеров URL и выбор клавиши открытия панели.</p>
         <p><strong>Для YouTube:</strong> скрытие мусора по 5 категориям, авто-широкий плеер, режим фокуса без рекомендаций, память скорости по каналам, снимок кадра в 4K (<code>Alt + Shift + S</code>), перевод комментариев и авто-качество.</p>
         <a class="button" href="userscripts/browser-tweaks-unified.user.js">Установить Browser Tweaks</a>
@@ -252,7 +252,7 @@ a { color: var(--accent); }
 
     <div class="cfg-shell">
       <div class="cfg-tabs" role="tablist" aria-label="Выбор генератора">
-        <button type="button" class="cfg-tab" role="tab" id="tab-bt" aria-controls="pane-bt" aria-selected="true">Browser Tweaks (JSON v1.3.0)</button>
+        <button type="button" class="cfg-tab" role="tab" id="tab-bt" aria-controls="pane-bt" aria-selected="true">Browser Tweaks (JSON v1.4.1)</button>
         <button type="button" class="cfg-tab" role="tab" id="tab-ff" aria-controls="pane-ff" aria-selected="false">Firefox Customization (user.js)</button>
       </div>
 
@@ -260,13 +260,22 @@ a { color: var(--accent); }
       <div class="cfg-pane" id="pane-bt" role="tabpanel" aria-labelledby="tab-bt">
         <div class="cfg-columns">
           <div class="cfg-box">
-            <h4>Ubuntu Light и общие функции</h4>
-            <label class="chk"><input type="checkbox" id="bt-font-enabled" checked><span>Включить кастомный шрифт Ubuntu Light</span></label>
+            <h4>Шрифт и общие функции</h4>
+            <label class="chk"><input type="checkbox" id="bt-font-enabled" checked><span>Заменять шрифт на сайтах</span></label>
             <div class="field-inline">
-              <label for="bt-font-intensity">Интенсивность:</label>
+              <label for="bt-font-family">Гарнитура:</label>
+              <input type="text" id="bt-font-family" list="bt-fonts" value="Ubuntu Light" maxlength="80">
+              <datalist id="bt-fonts">
+                <option>Ubuntu Light</option><option value="system-ui">Системный</option><option>Segoe UI</option>
+                <option>Arial</option><option>Verdana</option><option>Tahoma</option><option>Trebuchet MS</option>
+                <option>Georgia</option><option>Times New Roman</option>
+              </datalist>
+            </div>
+            <div class="field-inline">
+              <label for="bt-font-intensity">Где менять шрифт:</label>
               <select id="bt-font-intensity">
-                <option value="strong" selected>Выраженная</option>
-                <option value="soft">Мягкая</option>
+                <option value="soft" selected>Для чтения</option>
+                <option value="strong">Расширенный режим</option>
               </select>
             </div>
             <div class="field-inline">
@@ -432,10 +441,11 @@ a { color: var(--accent); }
     const payload = {
       app: 'Browser Tweaks',
       schemaVersion: 2,
-      scriptVersion: '1.3.0',
+      scriptVersion: '1.4.1',
       exportedAt: new Date().toISOString(),
       font: {
         enabled: document.getElementById('bt-font-enabled').checked,
+        family: document.getElementById('bt-font-family').value.trim() || 'Ubuntu Light',
         intensity: document.getElementById('bt-font-intensity').value,
         excludedHosts: excludedHosts,
         siteIntensity: {}
