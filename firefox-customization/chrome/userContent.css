@@ -1761,54 +1761,60 @@ url("about:newtab") {
     }
   }
 
-  /* ================== NEW TAB BACKGROUND BLUR MOD ========================= */
+  /* Firefox 162: wallpaper layer */
   @media -moz-pref("mod.new-tab.background.blur") {
-    body.activity-stream:is(.darkWallpaper, .lightWallpaper):after {
-      position: absolute !important;
-      z-index: -1 !important;
-      background-color: light-dark(hsla(0, 0%, 80%, 0.08), hsla(0, 0%, 10%, 0.3)) !important;
-      backdrop-filter: blur(20px) !important;
+    /* Nova can put the wallpaper classes on <html>. Blur the image itself so
+       shortcuts and text stay sharp, including on long, scrollable pages. */
+    :is(:root:is(.darkWallpaper, .lightWallpaper) body, body:is(.darkWallpaper, .lightWallpaper)) {
+      isolation: isolate;
+      background-image: none !important;
+    }
+
+    :is(:root:is(.darkWallpaper, .lightWallpaper) body, body:is(.darkWallpaper, .lightWallpaper))::before {
+      --firefoxcss-wallpaper-blur: 20px;
       content: "";
-      inset: 0;
+      position: fixed;
+      z-index: -1;
+      pointer-events: none;
+      inset: calc(-1 * var(--firefoxcss-wallpaper-blur));
+      background: var(--newtab-wallpaper, none) var(--newtab-wallpaper-backgroundPosition, center) / cover no-repeat;
+      background-color: var(--newtab-wallpaper-color, transparent);
+      filter: blur(var(--firefoxcss-wallpaper-blur));
 
       @media -moz-pref("mod.new-tab.background.blur", 1) {
-        backdrop-filter: blur(4px) !important;
+        --firefoxcss-wallpaper-blur: 4px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 2) {
-        backdrop-filter: blur(8px) !important;
+        --firefoxcss-wallpaper-blur: 8px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 3) {
-        backdrop-filter: blur(12px) !important;
+        --firefoxcss-wallpaper-blur: 12px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 4) {
-        backdrop-filter: blur(16px) !important;
-      }
-
-      @media -moz-pref("mod.new-tab.background.blur", 5) {
-        backdrop-filter: blur(20px) !important;
+        --firefoxcss-wallpaper-blur: 16px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 6) {
-        backdrop-filter: blur(24px) !important;
+        --firefoxcss-wallpaper-blur: 24px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 7) {
-        backdrop-filter: blur(32px) !important;
+        --firefoxcss-wallpaper-blur: 32px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 8) {
-        backdrop-filter: blur(50px) !important;
+        --firefoxcss-wallpaper-blur: 50px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 9) {
-        backdrop-filter: blur(80px) !important;
+        --firefoxcss-wallpaper-blur: 80px;
       }
 
       @media -moz-pref("mod.new-tab.background.blur", 10) {
-        backdrop-filter: blur(140px) !important;
+        --firefoxcss-wallpaper-blur: 140px;
       }
     }
   }
@@ -2418,6 +2424,64 @@ url("about:newtab") {
   }
 }
 
+/* Firefox 162: pinned shortcuts */
+@-moz-document url("about:home"), url("about:newtab") {
+  @media -moz-pref("mod.homepage.pinned.icons-only") {
+    #root .top-sites .top-sites-list .top-site-outer .top-site-button:has(.title.pinned) {
+      display: block !important;
+      position: relative !important;
+      width: min(88px, 100%) !important;
+      height: auto !important;
+      aspect-ratio: 1;
+      padding: 0 !important;
+      margin-inline: auto !important;
+      border-radius: 10px !important;
+      backdrop-filter: none !important;
+      filter: none !important;
+      background-color: light-dark(rgb(249 249 251 / .86), rgb(30 28 34 / .83)) !important;
+
+      & > :is(.title, .icon-pin-small) {
+        display: none !important;
+      }
+
+      & > .tile {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        position: absolute !important;
+        inset: 0 !important;
+        backdrop-filter: none !important;
+        filter: none !important;
+        width: 100% !important;
+        height: 100% !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        background: transparent !important;
+        box-shadow: none !important;
+        border: 0 !important;
+        outline: none !important;
+      }
+
+      & :is(.icon-stack, .icon-wrapper) {
+        position: relative !important;
+        inset: auto !important;
+        margin: 0 !important;
+        transform: none !important;
+      }
+
+      &:is(:hover, :focus-visible) {
+        background-color: light-dark(#fff, #414047) !important;
+      }
+
+      &:focus-visible {
+        outline: 2px solid AccentColor !important;
+        outline-offset: 2px !important;
+      }
+    }
+  }
+}
+/* End Firefox 162 */
+
 @-moz-document url("about:config") {
   body .config-background-wrapper .config-background::after{
     content:
@@ -2458,6 +2522,7 @@ url("about:newtab") {
   "   • mod.spill-theme\A"
   "   • mod.card-theme.style.1  •  mod.card-theme.style.2\A"
   "   • [number] mod.new-tab.background.blur [1 to 10 intensity] - Default [5]\A"
+  "   • mod.homepage.pinned.icons-only\A"
   "   • mod.center.widgets  •  mod.centered.widgets.hide.title-text\A"
   " \A "
   "- Other:\A"

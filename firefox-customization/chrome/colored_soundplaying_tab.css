@@ -3,11 +3,13 @@
 @media not -moz-pref("mod.disable.colored.sound.tab") {
   :root {
     /* Change to any color you want */
-    --firefoxcss-colored-sound-tab: #5960c482 !important;
+    --firefoxcss-colored-sound-tab: #48a77668 !important;
+    @media (prefers-color-scheme: light) {
+      --firefoxcss-colored-sound-tab: #27774741 !important;
+    }
   }
 
-  #tabbrowser-tabs .tabbrowser-tab:is([soundplaying]) .tab-background:not([selected]) {
-    background-color: var(--firefoxcss-colored-sound-tab) !important;
-    transition: background-color 500ms ease !important;
+  :root#main-window #tabbrowser-tabs .tabbrowser-tab[soundplaying]:not([muted]) > .tab-stack > .tab-background:not([selected]) {
+    background-image: linear-gradient(var(--firefoxcss-colored-sound-tab), var(--firefoxcss-colored-sound-tab)) !important;
   }
 }

@@ -3643,19 +3643,10 @@ toolbar .toolbarbutton-1:not([disabled="true"]):is([open], [checked], :hover:act
     panel#permission-popup,
     panel#tab-preview-panel,
     menupopup#BMB_bookmarksPopup,
-    panel#notification-popup
-/*     Disable as not always triggers blur */
-/*  .bookmark-item .toolbar-menupopup,
-    .bookmark-item .toolbar-menupopup menupopup  */ {
+    panel#notification-popup {
       appearance: menupopup !important;
       background-color: transparent !important;
       --panel-background-color: light-dark(rgba(255, 255, 255, 0.7), rgba(0, 0, 0, 0.6)) !important;
-/*         --panel-background-color: linear-gradient(145deg, 
-        rgba(255, 255, 255, .075), 
-        rgba(255, 255, 255, .012) 54%, transparent 76%), 
-         rgba(29, 29, 34, .78) !important;  */
-
-      /* Disables gray area around the menu */
       --panel-box-shadow-margin: 0px !important;
     }
 
@@ -3691,7 +3682,6 @@ toolbar .toolbarbutton-1:not([disabled="true"]):is([open], [checked], :hover:act
       appearance: menupopup !important;
       --panel-background-color: light-dark(rgba(255, 255, 255, 0.7), rgba(0, 0, 0, 0.6)) !important;
       background-color: transparent !important;
-      /* Disables gray area around the menu */
       --panel-box-shadow-margin: 0px !important;
     }
   }
@@ -4071,3 +4061,129 @@ panel-item.searchmode-switcher-installed {
     font-weight: 300 !important;
   }
 }
+
+
+/* Firefox 162: address bar glass */
+@media -moz-pref("mod.searchbar.blur") or -moz-pref("mod.combined.extra.blur")
+    or -moz-pref("mod.popout.searchbar") or -moz-pref("mod.popout.searchbar.no-animation") {
+  #navigator-toolbox #urlbar[popover-open][open] > .urlbar-background,
+  #navigator-toolbox #urlbar[popover-open] > .urlbarView > .urlbarView-background {
+    background: light-dark(rgb(249 249 251 / .78), rgb(25 25 28 / .70)) !important;
+    backdrop-filter: blur(20px) saturate(1.4) !important;
+    border: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+    @media (prefers-color-scheme: dark) {
+      backdrop-filter: blur(20px) saturate(1.4) brightness(.6) !important;
+    }
+  }
+
+  #urlbar[popover-open] > .urlbarView > .urlbarView-background {
+    inset: 0 !important;
+    clip-path: none !important;
+    border-radius: 0 0 var(--firefoxcss-border-radius) var(--firefoxcss-border-radius) !important;
+  }
+
+  #urlbar[popover-open] > .urlbar-background {
+    inset: 0 !important;
+    clip-path: none !important;
+    border-radius: var(--firefoxcss-border-radius) var(--firefoxcss-border-radius) 0 0 !important;
+  }
+}
+
+/* The results are a native top-layer popover, anchored to the input box. */
+@media -moz-pref("mod.popout.searchbar") or -moz-pref("mod.popout.searchbar.no-animation") {
+  #navigator-toolbox:has(#urlbar[popover-open]:not([in-page])) {
+    z-index: 5 !important;
+  }
+
+  :root:not([customizing]) #urlbar[popover-open]:not([in-page]) {
+    position: fixed !important;
+    inset: 18vh 0 auto !important;
+    width: clamp(min(800px, 90vw), 68vw, min(1200px, 90vw)) !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    z-index: 10 !important;
+    opacity: 1 !important;
+    will-change: auto !important;
+    transition: none !important;
+  }
+
+  :root:not([customizing]) #urlbar[popover-open]:not([in-page]) > .urlbar-input-container {
+    min-height: 40px !important;
+    margin: 0 !important;
+    padding-inline: 6px !important;
+  }
+
+  #urlbar[popover-open]:not([in-page]) > .urlbarView:popover-open {
+    max-height: 65vh !important;
+    margin: 0 !important;
+  }
+
+  #urlbar-container:has(#urlbar[popover-open]:not([in-page]))::before {
+    content: "";
+    display: block;
+    flex: 1;
+    height: var(--firefoxcss-searchbar-height);
+    background-color: light-dark(#0001, #0004);
+    border-radius: var(--firefoxcss-border-radius);
+  }
+
+  @media (prefers-reduced-motion: no-preference) and (not -moz-pref("mod.popout.searchbar.no-animation")) {
+    #urlbar[popover-open]:not([in-page]) > .urlbarView:popover-open {
+      animation: firefoxcss-search-appear 140ms ease-out;
+    }
+    @keyframes firefoxcss-search-appear {
+      from { clip-path: inset(0 0 12%); }
+      to { clip-path: inset(0); }
+    }
+  }
+}
+/* End Firefox 162 */
+
+/* Firefox 162: Windows toolbar glass */
+@media (-moz-windows-mica) and -moz-pref("mod.toolbar.windows.glass") {
+  :root#main-window[customtitlebar]:not([lwtheme], [builtintheme], [inFullscreen], [customizing]) {
+    background: light-dark(#f5f5f588, #12121688) !important;
+
+    & > body,
+    & #navigator-toolbox,
+    & #navigator-toolbox :is(#nav-bar, #TabsToolbar, #PersonalToolbar, #toolbar-menubar),
+    & #browser,
+    & #sidebar-container:not([sidebar-launcher-expanded], [sidebar-ongoing-animations]) {
+      background: transparent !important;
+    }
+  }
+}
+/* End Firefox 162 */
+
+/* Firefox 162: popup corners */
+@media (-moz-platform: windows) and (prefers-contrast: no-preference) {
+  :root#main-window :is(panel[type="arrow"], menupopup):not(#ContentSelectDropdownPopup) {
+    /* Use a single rounded surface for the panel and its shadow. */
+    appearance: none !important;
+    background: transparent !important;
+    --panel-border-radius: var(--firefoxcss-popupmenus-border-radius) !important;
+    --panel-border-color: light-dark(#c7c7cb, #38383e) !important;
+    --panel-box-shadow-margin: 6px !important;
+    --panel-box-shadow: 0 2px 6px rgb(0 0 0 / .35) !important;
+    --panel-background-color: light-dark(#f5f5f7, #17181b) !important;
+    --panel-text-color: light-dark(#18181b, #f2f2f4) !important;
+  }
+
+  /* Ordinary tooltips paint their own background and border. */
+  :root#main-window tooltip {
+    appearance: none !important;
+    -moz-default-appearance: none !important;
+    background-color: var(--firefoxcss-main-bg-color) !important;
+    color: light-dark(#18181b, #f2f2f4) !important;
+    border-color: light-dark(#c7c7cb, #38383e) !important;
+    border-width: 1px !important;
+    border-radius: var(--firefoxcss-popupmenus-border-radius) !important;
+    box-shadow: 0 2px 8px rgb(0 0 0 / .3) !important;
+    padding: 5px 8px !important;
+  }
+}
+/* End Firefox 162 popup corners */
